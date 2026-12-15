@@ -1,0 +1,816 @@
+import React, { useState, useEffect, useId, useRef } from 'react';
+import { Navbar } from './components/Navbar';
+import { SearchClaimBar } from './components/SearchClaimBar';
+import { LiveWebSearch } from './components/LiveWebSearch';
+import { FastSearchResultsView } from './components/FastSearchResultsView';
+import { VerdictGauge } from './components/VerdictGauge';
+import { FourPillarsView } from './components/FourPillarsView';
+import { PreferenceWeightSliders } from './components/PreferenceWeightSliders';
+import { ManuscriptMapLocator } from './components/ManuscriptMapLocator';
+import { RecommendedBooksPanel } from './components/RecommendedBooksPanel';
+import { InteractiveTimeline } from './components/InteractiveTimeline';
+import { EtymologyPanel } from './components/EtymologyPanel';
+import { RigorAndCounterarguments } from './components/RigorAndCounterarguments';
+import { SourceContextModal } from './components/SourceContextModal';
+import { HierarchyGuideModal } from './components/HierarchyGuideModal';
+import { FollowUpChatEngine } from './components/FollowUpChatEngine';
+import { ChatHistoryDrawer } from './components/ChatHistoryDrawer';
+import { LinguisticRootsPanel } from './components/LinguisticRootsPanel';
+import { SearchOptimizationPanel } from './components/SearchOptimizationPanel';
+import { CURATED_DOSSIERS } from './data/curatedDossiers';
+import {
+  ProphecyReport,
+  ClaimCategory,
+  SourceCitation,
+  FastSearchResponse,
+  DomainWeights,
+  ChatSession,
+  FollowUpChatMessage,
+  VerifiedChatCitation,
+} from './types/prophecy';
+import { generateMarkdownReport, downloadFile } from './utils/exportDossier';
+import { matchCuratedDossier, normalizeSlug } from './utils/matchCuratedDossier';
+import {
+  AlertCircle,
+  RefreshCw,
+  Globe,
+  Layers,
+  Languages,
+  MessageSquare,
+} from 'lucide-react';
+
+const LOCAL_STORAGE_KEY = 'prophecy_engine_history_v1';
+const CHAT_SESSIONS_STORAGE_KEY = 'prophecy_engine_chat_sessions_v1';
+
+const DEFAULT_WEIGHTS: DomainWeights = {
+  occult_history: 80,
+  scriptural_concept: 75,
+  ancient_archaeology: 90,
+  scientific_myth: 85,
+};
+
+function makeInitialSession(
+  topic: string,
+  category: ClaimCategory,
+  reportId: string
+): ChatSession {
+  const now = new Date().toISOString();
+  const shortTitle = topic.slice(0, 42) + (topic.length > 42 ? '...' : '');
+  return {
+    id: `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    reportId,
+    title: shortTitle || 'Investigation Thread',
+    topic,
+    category,
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+  };
+}
+
+function isHttpUrl(url?: string | null): boolean {
+  return Boolean(url && /^https?:\/\//i.test(url.trim()));
+}
+
+function extractVerifiedCitations(
+  report: ProphecyReport | null,
+  searchResult: FastSearchResponse | null,
+  activeView: 'verify' | 'search' | 'linguistic'
+): VerifiedChatCitation[] {
+  if (activeView === 'search' && searchResult) {
+    const webCitations: VerifiedChatCitation[] = (searchResult.googleResults || []).map(
+      (r, idx) => ({
+        id: `web-${idx}`,
+        title: r.title,
+        sourcePlatform: r.sourceName,
+        yearOrEra: r.dateOrYear,
+        excerpt: r.snippet,
+        url: isHttpUrl(r.url) ? r.url : undefined,
+        pillar: 'web',
+      })
+    );
+    const recCitations: VerifiedChatCitation[] = (searchResult.recommendedSources || []).map(
+      (s, idx) => ({
+        id: `rec-${idx}`,
+        title: s.title,
+        authorOrSource: s.author,
+        work: s.work,
+        sourcePlatform: s.type,
+        excerpt: s.description,
+        url: isHttpUrl(s.url) ? s.url : undefined,
+        pillar: 'academic',
+      })
+    );
+    return [...webCitations, ...recCitations];
+  }
+
+  if (!report?.pillars) return [];
+  const pillarKeys = ['academic', 'historical', 'scriptural', 'esoteric'] as const;
+  const out: VerifiedChatCitation[] = [];
+  for (const pk of pillarKeys) {
+    const sources = report.pillars[pk]?.sources || [];
+    for (const src of sources) {
+      const safeUrl = isHttpUrl(src.urlOrArchiveRef)
+        ? src.urlOrArchiveRef
+        : isHttpUrl(src.onlineSourceUrl)
+          ? src.onlineSourceUrl
+          : undefined;
+      out.push({
+        id: src.id,
+        title: src.title,
+        authorOrSource: src.authorOrSource,
+        work: src.work,
+        yearOrEra: src.yearOrEra,
+        pillar: src.pillar || pk,
+        tierLabel: src.tierLabel,
+        stance: src.stance,
+        excerpt: src.primaryExcerpt,
+        url: safeUrl,
+        sourcePlatform: src.sourcePlatform,
+      });
+    }
+  }
+  return out;
+}
+
+export default function App() {
+  const viewTabIdPrefix = useId();
+  const viewTabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const [currentReport, setCurrentReport] = useState<ProphecyReport | null>(CURATED_DOSSIERS[0]);
+  const [searchResult, setSearchResult] = useState<FastSearchResponse | null>(null);
+  const [activeView, setActiveView] = useState<'verify' | 'search' | 'linguistic'>('verify');
+  const [historyReports, setHistoryReports] = useState<ProphecyReport[]>([]);
+  const [isLoadingSearch, setIsLoadingSearch] = useState<boolean>(false);
+  const [isLoadingVerify, setIsLoadingVerify] = useState<boolean>(false);
+  const [loadingStage, setLoadingStage] = useState<string>('');
+  const [error, setError] = useState<string | null>(null);
+  const [selectedCategory, setSelectedCategory] = useState<ClaimCategory>('Scriptural Concept');
+  const [selectedSourceForContext, setSelectedSourceForContext] = useState<SourceCitation | null>(null);
+  const [isHierarchyGuideOpen, setIsHierarchyGuideOpen] = useState<boolean>(false);
+
+  // Domain weighting sliders state (ported from Argon UI)
+  const [domainWeights, setDomainWeights] = useState<DomainWeights>(DEFAULT_WEIGHTS);
+
+  // Multi-session chat drawer state (persisted in localStorage)
+  const [chatSessions, setChatSessions] = useState<ChatSession[]>(() => {
+    try {
+      const saved = localStorage.getItem(CHAT_SESSIONS_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    } catch {
+      /* ignore malformed storage */
+    }
+    return [
+      makeInitialSession(
+        CURATED_DOSSIERS[0].query,
+        CURATED_DOSSIERS[0].category,
+        CURATED_DOSSIERS[0].id
+      ),
+    ];
+  });
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => chatSessions[0]?.id || '');
+  const [isChatDrawerOpen, setIsChatDrawerOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(CHAT_SESSIONS_STORAGE_KEY, JSON.stringify(chatSessions.slice(0, 30)));
+    } catch (e) {
+      console.error('Failed to persist chat sessions:', e);
+    }
+  }, [chatSessions]);
+
+  // Load evaluation history from localStorage on mount
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setHistoryReports(parsed);
+        } else {
+          setHistoryReports(CURATED_DOSSIERS);
+        }
+      } else {
+        setHistoryReports(CURATED_DOSSIERS);
+      }
+    } catch {
+      setHistoryReports(CURATED_DOSSIERS);
+    }
+  }, []);
+
+  const saveToHistory = (report: ProphecyReport) => {
+    setHistoryReports((prev) => {
+      const filtered = prev.filter((r) => r.query.toLowerCase() !== report.query.toLowerCase());
+      const updated = [report, ...filtered].slice(0, 15);
+      try {
+        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(updated));
+      } catch (e) {
+        console.error('Failed to save to localStorage:', e);
+      }
+      return updated;
+    });
+  };
+
+  // Multi-session chat handlers (keyed by activeReportId)
+  const activeReportId =
+    activeView === 'search' && searchResult
+      ? `search-${normalizeSlug(searchResult.query)}`
+      : currentReport?.id ||
+        (searchResult ? `search-${normalizeSlug(searchResult.query)}` : 'default-session');
+
+  const activeTopic =
+    activeView === 'search' && searchResult
+      ? searchResult.query
+      : currentReport?.query || searchResult?.query || 'General Historical Inquiry';
+
+  const activeContextSummary =
+    activeView === 'search' && searchResult
+      ? searchResult.summary
+      : currentReport?.verdict.executiveSummary || searchResult?.summary;
+
+  const activeVerifiedCitations = extractVerifiedCitations(
+    currentReport,
+    searchResult,
+    activeView
+  );
+
+  const activeSession =
+    chatSessions.find((s) => s.id === activeSessionId) ||
+    chatSessions.find((s) => s.reportId === activeReportId) ||
+    chatSessions[0] ||
+    makeInitialSession(activeTopic, selectedCategory, activeReportId);
+
+  const ensureSessionForReport = (
+    reportId: string,
+    topic: string,
+    category: ClaimCategory
+  ) => {
+    const normTopic = topic.trim().toLowerCase();
+    const existing = chatSessions.find(
+      (s) =>
+        s.reportId === reportId ||
+        (!s.reportId && s.topic.trim().toLowerCase() === normTopic)
+    );
+    if (existing) {
+      if (!existing.reportId) {
+        setChatSessions((prev) =>
+          prev.map((s) => (s.id === existing.id ? { ...s, reportId } : s))
+        );
+      }
+      setActiveSessionId(existing.id);
+      return;
+    }
+    const created = makeInitialSession(topic, category, reportId);
+    setChatSessions((prev) => [created, ...prev].slice(0, 30));
+    setActiveSessionId(created.id);
+  };
+
+  useEffect(() => {
+    ensureSessionForReport(activeReportId, activeTopic, selectedCategory);
+    // Switch or create chat session strictly when activeReportId changes; never wipe on activeTopic changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeReportId]);
+
+  const handleAppendChatMessage = (sessionId: string, msg: FollowUpChatMessage) => {
+    setChatSessions((prev) =>
+      prev.map((s) =>
+        s.id === sessionId
+          ? {
+              ...s,
+              updatedAt: new Date().toISOString(),
+              messages: [...s.messages, msg],
+            }
+          : s
+      )
+    );
+  };
+
+  const handleNewChatSession = () => {
+    const created = makeInitialSession(activeTopic, selectedCategory, activeReportId);
+    setChatSessions((prev) => [created, ...prev].slice(0, 30));
+    setActiveSessionId(created.id);
+    setIsChatDrawerOpen(false);
+  };
+
+  const handleClearChatSession = (sessionId: string) => {
+    setChatSessions((prev) =>
+      prev.map((s) =>
+        s.id === sessionId ? { ...s, messages: [], updatedAt: new Date().toISOString() } : s
+      )
+    );
+  };
+
+  const handleDeleteChatSession = (sessionId: string) => {
+    setChatSessions((prev) => {
+      const remaining = prev.filter((s) => s.id !== sessionId);
+      if (remaining.length === 0) {
+        const fresh = makeInitialSession(activeTopic, selectedCategory, activeReportId);
+        setActiveSessionId(fresh.id);
+        return [fresh];
+      }
+      if (activeSessionId === sessionId) {
+        setActiveSessionId(remaining[0].id);
+      }
+      return remaining;
+    });
+  };
+
+  const handleClearAllChatSessions = () => {
+    const fresh = makeInitialSession(activeTopic, selectedCategory, activeReportId);
+    setChatSessions([fresh]);
+    setActiveSessionId(fresh.id);
+  };
+
+  // 1. "Search" button action: Fast Gemini Knowledge Briefing & recommended sources
+  const handleSearch = async (query: string, category: ClaimCategory) => {
+    setError(null);
+    setIsLoadingSearch(true);
+
+    try {
+      const response = await fetch('/api/v1/search/briefing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, category }),
+      });
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(
+          data.detail || data.error || `Search failed with status ${response.status}`
+        );
+      }
+
+      const data = await response.json();
+      if (!data.searchResult) {
+        throw new Error('Received invalid search result from engine.');
+      }
+
+      setSearchResult(data.searchResult);
+      setActiveView('search');
+    } catch (err: any) {
+      console.error('Search request error:', err);
+      setError(err.message || 'Failed to complete knowledge briefing search.');
+    } finally {
+      setIsLoadingSearch(false);
+    }
+  };
+
+  // 2. "Cross-Verify" button action: 4-Pillar Epistemic Evaluation + RAG
+  const handleCrossVerify = async (claim: string, category: ClaimCategory) => {
+    setError(null);
+    setIsLoadingVerify(true);
+    setLoadingStage('Querying primary cuneiform, scriptural corpora & academic databases...');
+
+    const stageTimer1 = setTimeout(() => {
+      setLoadingStage('Auditing 4-tier source hierarchy & preserving textual context...');
+    }, 1500);
+
+    const stageTimer2 = setTimeout(() => {
+      setLoadingStage('Synthesizing 4-pillar cross-evaluation and historical timeline...');
+    }, 3200);
+
+    try {
+      const response = await fetch('/api/v1/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ claim, category }),
+      });
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(
+          data.detail || data.error || `Evaluation failed with status ${response.status}`
+        );
+      }
+
+      const data = await response.json();
+      if (!data.report) {
+        throw new Error('Received invalid report format from evaluation server.');
+      }
+
+      setCurrentReport(data.report);
+      saveToHistory(data.report);
+      setActiveView('verify');
+    } catch (err: any) {
+      console.error('Cross-verification request error:', err);
+      const matched = matchCuratedDossier(claim, CURATED_DOSSIERS, 0.75);
+
+      if (matched) {
+        setCurrentReport(matched);
+        saveToHistory(matched);
+        setActiveView('verify');
+      } else {
+        setError(
+          err.message || 'Failed to synthesize 4-pillar cross-evaluation. Please try a different query.'
+        );
+      }
+    } finally {
+      clearTimeout(stageTimer1);
+      clearTimeout(stageTimer2);
+      setIsLoadingVerify(false);
+      setLoadingStage('');
+    }
+  };
+
+  const handleExportMarkdown = () => {
+    if (!currentReport) return;
+    const md = generateMarkdownReport(currentReport);
+    const safeTitle = currentReport.query.slice(0, 30).replace(/[^a-zA-Z0-9]/g, '_');
+    downloadFile(md, `prophecy_dossier_${safeTitle}.md`);
+  };
+
+  const handlePrint = () => {
+    window.print();
+  };
+
+  const availableTabs: {
+    key: 'verify' | 'search' | 'linguistic';
+    label: string;
+    icon: typeof Layers;
+    activeCls: string;
+    iconCls: string;
+  }[] = [
+    ...(currentReport
+      ? [
+          {
+            key: 'verify' as const,
+            label: '4-Pillar Cross-Evaluation',
+            icon: Layers,
+            activeCls: 'bg-amber-950/80 text-amber-300 border border-amber-700/80 shadow-sm',
+            iconCls: 'text-amber-400',
+          },
+        ]
+      : []),
+    ...(searchResult
+      ? [
+          {
+            key: 'search' as const,
+            label: 'Google Search & Sources',
+            icon: Globe,
+            activeCls: 'bg-sky-950/80 text-sky-300 border border-sky-700/80 shadow-sm',
+            iconCls: 'text-sky-400',
+          },
+        ]
+      : []),
+    ...(currentReport || searchResult
+      ? [
+          {
+            key: 'linguistic' as const,
+            label: 'Linguistic Roots & Drift',
+            icon: Languages,
+            activeCls: 'bg-emerald-950/80 text-emerald-300 border border-emerald-700/80 shadow-sm',
+            iconCls: 'text-emerald-400',
+          },
+        ]
+      : []),
+  ];
+
+  const handleViewTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    e.preventDefault();
+    const nextIdx =
+      e.key === 'ArrowRight'
+        ? (idx + 1) % availableTabs.length
+        : (idx - 1 + availableTabs.length) % availableTabs.length;
+    setActiveView(availableTabs[nextIdx].key);
+    viewTabRefs.current[nextIdx]?.focus();
+  };
+
+  return (
+    <div className="min-h-screen bg-stone-950 text-stone-100 flex flex-col font-sans selection:bg-amber-900/40 selection:text-amber-200">
+      {/* Top Academic Navigation */}
+      <Navbar
+        onOpenHierarchyGuide={() => setIsHierarchyGuideOpen(true)}
+        onExportMarkdown={handleExportMarkdown}
+        onPrintReport={handlePrint}
+        historyReports={historyReports}
+        onSelectHistoricalReport={(rep) => {
+          setCurrentReport(rep);
+          setActiveView('verify');
+        }}
+        currentReport={currentReport}
+        chatSessionCount={chatSessions.length}
+        isChatDrawerOpen={isChatDrawerOpen}
+        onOpenChatDrawer={() => setIsChatDrawerOpen(true)}
+      />
+
+      {/* Main Investigative Content Area */}
+      <main className="flex-1 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6 w-full">
+        {/* Universal Search & Verification Engine Input Bar */}
+        <SearchClaimBar
+          onSearch={handleSearch}
+          onCrossVerify={handleCrossVerify}
+          isLoadingSearch={isLoadingSearch}
+          isLoadingVerify={isLoadingVerify}
+          selectedCategory={selectedCategory}
+          onSelectCategory={(cat) => setSelectedCategory(cat)}
+        />
+
+        {/* Live internet search (SerpApi via FastAPI /api/v1/search/web) */}
+        <LiveWebSearch />
+
+        {/* View Switcher Tablist: 4-Pillar Cross-Evaluation | Google Search & Sources | Linguistic Roots & Drift */}
+        {availableTabs.length > 0 && !isLoadingSearch && !isLoadingVerify && (
+          <div className="flex items-center justify-between border-b border-stone-800 pb-2 gap-3">
+            <div
+              role="tablist"
+              aria-label="Investigation Workspace Views"
+              className="flex items-center gap-2 overflow-x-auto"
+            >
+              {availableTabs.map((tab, idx) => {
+                const Icon = tab.icon;
+                const isSelected = activeView === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    ref={(el) => {
+                      viewTabRefs.current[idx] = el;
+                    }}
+                    type="button"
+                    role="tab"
+                    id={`${viewTabIdPrefix}-${tab.key}`}
+                    aria-selected={isSelected}
+                    tabIndex={isSelected ? 0 : -1}
+                    onClick={() => setActiveView(tab.key)}
+                    onKeyDown={(e) => handleViewTabKeyDown(e, idx)}
+                    className={`prophecy-tab px-4 py-2 rounded-lg text-xs font-semibold uppercase tracking-wider flex items-center gap-2 transition-all whitespace-nowrap cursor-pointer ${
+                      isSelected
+                        ? tab.activeCls
+                        : 'text-stone-400 hover:text-stone-200 hover:bg-stone-900/60'
+                    }`}
+                  >
+                    <Icon className={`w-3.5 h-3.5 ${tab.iconCls}`} />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Quick Context Pill */}
+            <div className="hidden sm:flex items-center gap-2 text-[11px] font-mono text-stone-500 shrink-0">
+              {activeView === 'search' ? (
+                <span className="text-sky-400/80">Knowledge Briefing Mode</span>
+              ) : activeView === 'linguistic' ? (
+                <span className="text-emerald-400/80">Diachronic Philology Mode</span>
+              ) : (
+                <span className="text-amber-400/80">4-Pillar Epistemic Verification Mode</span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Loading Indicator for Google Search Mode */}
+        {isLoadingSearch && (
+          <div className="rounded-xl border border-stone-800 bg-stone-900/90 p-8 text-center space-y-4 shadow-xl animate-in fade-in duration-200">
+            <RefreshCw className="w-8 h-8 text-sky-400 animate-spin mx-auto" />
+            <div className="space-y-1">
+              <h4 className="font-serif font-bold text-lg text-stone-200">
+                Searching Knowledge Archives
+              </h4>
+              <p className="text-xs font-mono text-sky-400">
+                Retrieving web sources, scholarly monographs, and Gemini knowledge briefing...
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Loading Indicator for 4-Pillar Cross-Verification Mode */}
+        {isLoadingVerify && (
+          <div className="rounded-xl border border-stone-800 bg-stone-900/90 p-8 text-center space-y-4 shadow-xl animate-in fade-in duration-300">
+            <RefreshCw className="w-8 h-8 text-amber-500 animate-spin mx-auto" />
+            <div className="space-y-1">
+              <h4 className="font-serif font-bold text-lg text-stone-200">
+                Executing 4-Pillar Cross-Evaluation
+              </h4>
+              <p className="text-xs font-mono text-amber-400">
+                {loadingStage || 'Auditing primary manuscripts, cuneiform, and scripture...'}
+              </p>
+              <p className="text-[11px] text-stone-500 font-sans max-w-lg mx-auto pt-1">
+                Auditing cuneiform tablets, canonical scripture, peer-reviewed science, and esoteric origins under strict source hierarchy.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Error Display */}
+        {error && !isLoadingSearch && !isLoadingVerify && (
+          <div className="p-4 rounded-xl bg-rose-950/40 border border-rose-800/80 text-rose-200 flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1 text-xs">
+              <span className="font-bold text-rose-300 uppercase tracking-wider block font-mono">
+                Investigation Alert
+              </span>
+              <p>{error}</p>
+            </div>
+          </div>
+        )}
+
+        {/* VIEW 1: Fast Google Search & Gemini Knowledge Briefing */}
+        {activeView === 'search' && searchResult && !isLoadingSearch && !isLoadingVerify && (
+          <div
+            role="tabpanel"
+            aria-labelledby={`${viewTabIdPrefix}-search`}
+            className="space-y-8 animate-in fade-in duration-200"
+          >
+            <FastSearchResultsView
+              searchResult={searchResult}
+              onTriggerCrossVerify={(q) => handleCrossVerify(q, selectedCategory)}
+              isLoadingVerify={isLoadingVerify}
+            />
+
+            <FollowUpChatEngine
+              reportId={activeReportId}
+              activeTopic={searchResult.query}
+              category={selectedCategory}
+              contextSummary={searchResult.summary}
+              verifiedCitations={activeVerifiedCitations}
+              activeSession={activeSession}
+              sessionCount={chatSessions.length}
+              onAppendMessage={handleAppendChatMessage}
+              onNewSession={handleNewChatSession}
+              onClearSession={handleClearChatSession}
+              onOpenDrawer={() => setIsChatDrawerOpen(true)}
+            />
+          </div>
+        )}
+
+        {/* VIEW 2: Full 4-Pillar Cross-Evaluation Dossier */}
+        {activeView === 'verify' && currentReport && !isLoadingSearch && !isLoadingVerify && (
+          <div
+            role="tabpanel"
+            aria-labelledby={`${viewTabIdPrefix}-verify`}
+            className="space-y-8 animate-in fade-in duration-200"
+          >
+            {/* Query Header Kicker */}
+            <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2 border-b border-stone-800 pb-3">
+              <div className="space-y-1">
+                <span className="text-[11px] font-mono text-stone-400 uppercase tracking-widest block">
+                  Active Investigation Dossier · {currentReport.category}
+                </span>
+                <h1 className="font-serif font-bold text-2xl sm:text-3xl text-stone-100 tracking-tight">
+                  "{currentReport.query}"
+                </h1>
+              </div>
+              <div className="text-xs font-mono text-stone-500">
+                Ref ID: <span className="text-stone-400">{currentReport.id}</span>
+              </div>
+            </div>
+
+            {/* Verdict Gauge */}
+            <VerdictGauge
+              verdict={currentReport.verdict}
+              entityType={currentReport.entityType}
+              quickKnowledgeSummary={currentReport.quickKnowledgeSummary}
+            />
+
+            {/* 4-Stage Search Optimization Telemetry */}
+            <SearchOptimizationPanel
+              query={currentReport.query}
+              domainExpansion={currentReport.domainExpansion}
+              telemetry={currentReport.searchOptimizationTelemetry}
+            />
+
+            {/* Domain Weighting Sliders & Live Verify-Myth Sync (Ported from Argon UI) */}
+            <PreferenceWeightSliders
+              activeQuery={currentReport.query}
+              pillars={currentReport.pillars}
+              weights={domainWeights}
+              onChangeWeights={setDomainWeights}
+            />
+
+            {/* 4-Pillar Comparison View */}
+            <FourPillarsView
+              pillars={currentReport.pillars}
+              onSelectSource={(source) => setSelectedSourceForContext(source)}
+            />
+
+            {/* Physical Manuscript Geo-Locator World Map */}
+            <ManuscriptMapLocator locations={currentReport.physicalManuscriptLocations || []} />
+
+            {/* Recommended Scholarly Book References */}
+            <RecommendedBooksPanel books={currentReport.recommendedBooks} />
+
+            {/* Interactive Timeline of Historical Evolution */}
+            <InteractiveTimeline timeline={currentReport.timeline} reportId={currentReport.id} />
+
+            {/* Linguistic Roots & Semantic Drift Summary */}
+            <EtymologyPanel etymology={currentReport.etymologyAndLinguisticRoots} />
+
+            {/* Scholarly Rigor, Critical Counterarguments, & Open Questions */}
+            <RigorAndCounterarguments
+              criticalCounterarguments={currentReport.criticalCounterarguments}
+              openScholarlyQuestions={currentReport.openScholarlyQuestions}
+            />
+
+            {/* Personalized Follow-Up Chat Engine */}
+            <FollowUpChatEngine
+              reportId={activeReportId}
+              activeTopic={currentReport.query}
+              category={currentReport.category}
+              contextSummary={currentReport.verdict.executiveSummary}
+              verifiedCitations={activeVerifiedCitations}
+              activeSession={activeSession}
+              sessionCount={chatSessions.length}
+              onAppendMessage={handleAppendChatMessage}
+              onNewSession={handleNewChatSession}
+              onClearSession={handleClearChatSession}
+              onOpenDrawer={() => setIsChatDrawerOpen(true)}
+            />
+          </div>
+        )}
+
+        {/* VIEW 3: Linguistic Roots & Semantic Drift Tab (Ported from Argon UI) */}
+        {activeView === 'linguistic' && !isLoadingSearch && !isLoadingVerify && (
+          <div
+            role="tabpanel"
+            aria-labelledby={`${viewTabIdPrefix}-linguistic`}
+            className="space-y-8 animate-in fade-in duration-200"
+          >
+            <LinguisticRootsPanel
+              activeTopic={activeTopic}
+              category={selectedCategory}
+              fallbackEtymology={currentReport?.etymologyAndLinguisticRoots}
+            />
+
+            <FollowUpChatEngine
+              reportId={activeReportId}
+              activeTopic={activeTopic}
+              category={selectedCategory}
+              contextSummary={activeContextSummary}
+              verifiedCitations={activeVerifiedCitations}
+              activeSession={activeSession}
+              sessionCount={chatSessions.length}
+              onAppendMessage={handleAppendChatMessage}
+              onNewSession={handleNewChatSession}
+              onClearSession={handleClearChatSession}
+              onOpenDrawer={() => setIsChatDrawerOpen(true)}
+            />
+          </div>
+        )}
+      </main>
+
+      {/* Floating Side Chat Drawer Trigger */}
+      <button
+        type="button"
+        onClick={() => setIsChatDrawerOpen(true)}
+        aria-haspopup="dialog"
+        aria-expanded={isChatDrawerOpen}
+        title="Open Researcher Chat History Drawer"
+        className="fixed right-0 top-1/2 -translate-y-1/2 z-30 hidden md:flex flex-col items-center gap-1.5 px-2 py-3 rounded-l-xl bg-stone-900/95 hover:bg-amber-950/80 border border-r-0 border-amber-700/50 text-amber-300 shadow-xl transition-all cursor-pointer"
+      >
+        <MessageSquare className="w-4 h-4 text-amber-400" />
+        <span
+          className="text-[10px] font-mono uppercase tracking-widest"
+          style={{ writingMode: 'vertical-rl' }}
+        >
+          Chat ({chatSessions.length})
+        </span>
+      </button>
+
+      {/* Footer */}
+      <footer className="border-t border-stone-800/80 bg-stone-950 py-8 text-xs text-stone-500 font-sans">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-4">
+          <div className="flex items-center gap-2">
+            <span className="font-display font-semibold text-stone-300">PROPHECY ENGINE</span>
+            <span>· Academic Cross-Evaluation Platform</span>
+          </div>
+          <div className="text-stone-500 text-center sm:text-right">
+            <span>Rigorous source hierarchy · Anti-hallucination context preservation · Non-falsifiability guardrails</span>
+          </div>
+        </div>
+      </footer>
+
+      {/* Multi-Session Chat History Drawer (<dialog>) */}
+      <ChatHistoryDrawer
+        isOpen={isChatDrawerOpen}
+        onClose={() => setIsChatDrawerOpen(false)}
+        sessions={chatSessions}
+        activeSessionId={activeSession.id}
+        onSelectSession={(id) => {
+          setActiveSessionId(id);
+          setIsChatDrawerOpen(false);
+        }}
+        onNewSession={handleNewChatSession}
+        onDeleteSession={handleDeleteChatSession}
+        onClearAll={handleClearAllChatSessions}
+      />
+
+      {/* Deep Source Context Modal */}
+      <SourceContextModal
+        source={selectedSourceForContext}
+        onClose={() => setSelectedSourceForContext(null)}
+      />
+
+      {/* Source Hierarchy & Rules Guide Modal */}
+      <HierarchyGuideModal
+        isOpen={isHierarchyGuideOpen}
+        onClose={() => setIsHierarchyGuideOpen(false)}
+      />
+    </div>
+  );
+}

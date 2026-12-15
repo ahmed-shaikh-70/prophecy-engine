@@ -1,0 +1,8 @@
+{
+  "name": "Prophecy Engine",
+  "description": "An academic investigative workspace cross-evaluating myths, claims, esoteric traditions, and scriptural concepts across academic science, historical manuscripts, scripture, and folklore.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

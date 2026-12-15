@@ -1,0 +1,379 @@
+import React, { useEffect, useId, useRef, useState } from 'react';
+import {
+  Languages,
+  Search,
+  ExternalLink,
+  Copy,
+  Check,
+  RefreshCw,
+  AlertTriangle,
+  CheckCircle2,
+} from 'lucide-react';
+import {
+  ClaimCategory,
+  LinguisticRootItem,
+  ProphecyReport,
+} from '../types/prophecy';
+
+interface LinguisticRootsPanelProps {
+  activeTopic: string;
+  category: ClaimCategory;
+  fallbackEtymology?: ProphecyReport['etymologyAndLinguisticRoots'];
+}
+
+const STRATA_FILTERS = ['all', 'Ancient', 'Historic', 'Exoteric', 'Archaeological'] as const;
+
+const STRATUM_BADGE: Record<string, string> = {
+  Ancient: 'bg-amber-950/60 text-amber-300 border-amber-700/60',
+  Historic: 'bg-sky-950/60 text-sky-300 border-sky-700/60',
+  Exoteric: 'bg-purple-950/60 text-purple-300 border-purple-700/60',
+  Archaeological: 'bg-emerald-950/60 text-emerald-300 border-emerald-700/60',
+};
+
+export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
+  activeTopic,
+  category,
+  fallbackEtymology,
+}) => {
+  const tabIdPrefix = useId();
+  const cacheRef = useRef<Map<string, { source: string; roots: LinguisticRootItem[] }>>(new Map());
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const [roots, setRoots] = useState<LinguisticRootItem[]>([]);
+  const [dataSource, setDataSource] = useState<string>('loading');
+  const [activeFilter, setActiveFilter] = useState<string>('all');
+  const [customLexeme, setCustomLexeme] = useState<string>('');
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isAnalyzingLexeme, setIsAnalyzingLexeme] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copiedJson, setCopiedJson] = useState<boolean>(false);
+
+  const seedFromEtymology = (): LinguisticRootItem[] => {
+    if (!fallbackEtymology || fallbackEtymology.length === 0) return [];
+    const strataCycle = ['Ancient', 'Historic', 'Exoteric', 'Archaeological'];
+    return fallbackEtymology.map((e, i) => ({
+      term: e.rootTerm,
+      stratum: strataCycle[i % strataCycle.length],
+      period: e.language,
+      rootEtymology: `${e.language} Root Lexicon`,
+      originalMeaning: e.literalMeaning,
+      modernDriftMeaning: e.historicalDrift,
+      driftDelta: 'Diachronic Drift',
+      scholarQuery: `${e.rootTerm} ${e.language} etymology`,
+    }));
+  };
+
+  useEffect(() => {
+    const topicKey = `${activeTopic.trim().toLowerCase()}::${category}`;
+    const cached = cacheRef.current.get(topicKey);
+    if (cached) {
+      setRoots(cached.roots);
+      setDataSource(cached.source);
+      setError(null);
+      return;
+    }
+
+    const seeded = seedFromEtymology();
+    if (seeded.length > 0) {
+      setRoots(seeded);
+      setDataSource('dossier-seed');
+    }
+
+    const controller = new AbortController();
+    setIsLoading(true);
+    setError(null);
+
+    fetch('/api/v1/linguistic-roots', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: activeTopic, category }),
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.detail || `Failed (${res.status})`);
+        }
+        return res.json();
+      })
+      .then((data) => {
+        if (Array.isArray(data.roots) && data.roots.length > 0) {
+          cacheRef.current.set(topicKey, { source: data.source || 'gemini', roots: data.roots });
+          setRoots(data.roots);
+          setDataSource(data.source || 'gemini');
+        }
+      })
+      .catch((err: any) => {
+        if (err?.name !== 'AbortError') {
+          setError(err?.message || 'Unable to load linguistic root analysis.');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [activeTopic, category]);
+
+  const handleAnalyzeLexeme = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const lex = customLexeme.trim();
+    if (lex.length < 2 || isAnalyzingLexeme) return;
+    setIsAnalyzingLexeme(true);
+    setError(null);
+
+    try {
+      const res = await fetch('/api/v1/linguistic-roots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: activeTopic, lexeme: lex, category }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || `Failed (${res.status})`);
+      }
+      const data = await res.json();
+      if (Array.isArray(data.roots)) {
+        setRoots(data.roots);
+        setDataSource(data.source || 'gemini');
+        setActiveFilter('all');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Failed to extract custom lexeme root.');
+    } finally {
+      setIsAnalyzingLexeme(false);
+    }
+  };
+
+  const handleCopyRootJson = async () => {
+    try {
+      await navigator.clipboard.writeText(
+        JSON.stringify(
+          {
+            endpoint: '/api/v1/linguistic-roots',
+            query: activeTopic,
+            roots,
+          },
+          null,
+          2
+        )
+      );
+      setCopiedJson(true);
+      setTimeout(() => setCopiedJson(false), 1800);
+    } catch {
+      /* ignore clipboard error */
+    }
+  };
+
+  const handleFilterKeyDown = (e: React.KeyboardEvent, idx: number) => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    e.preventDefault();
+    const nextIdx =
+      e.key === 'ArrowRight'
+        ? (idx + 1) % STRATA_FILTERS.length
+        : (idx - 1 + STRATA_FILTERS.length) % STRATA_FILTERS.length;
+    setActiveFilter(STRATA_FILTERS[nextIdx]);
+    tabRefs.current[nextIdx]?.focus();
+  };
+
+  const visibleRoots =
+    activeFilter === 'all'
+      ? roots
+      : roots.filter((r) => r.stratum.toLowerCase() === activeFilter.toLowerCase());
+
+  return (
+    <section className="space-y-6 animate-in fade-in duration-200">
+      {/* Header Banner */}
+      <div className="rounded-xl border border-stone-800 bg-stone-900/80 p-5 sm:p-6 space-y-5 shadow-xl">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1.5 max-w-3xl">
+            <div className="inline-flex items-center gap-2 px-2.5 py-0.5 rounded bg-amber-950/60 border border-amber-700/50 text-[10px] font-mono uppercase tracking-widest text-amber-300">
+              <Languages className="w-3.5 h-3.5 text-amber-400" />
+              <span>Diachronic Philology · Zero-Vagueness Root Recovery</span>
+            </div>
+            <h2 className="font-serif font-bold text-2xl sm:text-3xl text-stone-100">
+              Linguistic Roots &amp; Semantic Drift
+            </h2>
+            <p className="text-xs sm:text-sm text-stone-400 leading-relaxed">
+              Recovers what key terms across <strong className="text-stone-200">Ancient</strong>,{' '}
+              <strong className="text-stone-200">Historic</strong>,{' '}
+              <strong className="text-stone-200">Exoteric</strong>, and{' '}
+              <strong className="text-stone-200">Archaeological</strong> strata meant in their original contemporaneous period for{' '}
+              <span className="text-amber-300 font-medium">"{activeTopic}"</span>.
+            </p>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-stone-950 border border-stone-800 shrink-0 lg:w-72 space-y-2">
+            <div className="flex items-center justify-between text-[11px] font-mono text-stone-400">
+              <span>LEXICON ENGINE</span>
+              <span className="text-emerald-400">
+                ● {isLoading ? 'ANALYZING' : dataSource.toUpperCase()}
+              </span>
+            </div>
+            <div className="text-xs font-mono text-stone-200 truncate">
+              POST /api/v1/linguistic-roots
+            </div>
+            <div className="flex items-center justify-between text-[11px] font-mono text-stone-400 pt-1">
+              <span>
+                Terms: <strong className="text-stone-100">{visibleRoots.length}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={handleCopyRootJson}
+                className="inline-flex items-center gap-1 text-amber-400 hover:text-amber-300 underline cursor-pointer"
+              >
+                {copiedJson ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                <span>{copiedJson ? 'Copied' : 'Copy Root JSON'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Stratum Filter Tablist + Custom Lexeme Lookup */}
+        <div className="pt-4 border-t border-stone-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div
+            role="tablist"
+            aria-label="Context Stratum Filter"
+            className="flex items-center gap-1.5 overflow-x-auto pb-1"
+          >
+            {STRATA_FILTERS.map((stratum, idx) => {
+              const selected = activeFilter === stratum;
+              return (
+                <button
+                  key={stratum}
+                  ref={(el) => {
+                    tabRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  id={`${tabIdPrefix}-${stratum}`}
+                  aria-selected={selected}
+                  tabIndex={selected ? 0 : -1}
+                  onClick={() => setActiveFilter(stratum)}
+                  onKeyDown={(e) => handleFilterKeyDown(e, idx)}
+                  className={`prophecy-tab px-3 py-1.5 rounded-lg text-xs font-mono whitespace-nowrap transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-amber-950/70 text-amber-300 border border-amber-700/60'
+                      : 'bg-stone-950 text-stone-400 hover:text-stone-200 border border-stone-800'
+                  }`}
+                >
+                  {stratum === 'all' ? `All Strata (${roots.length})` : stratum}
+                </button>
+              );
+            })}
+          </div>
+
+          <form onSubmit={handleAnalyzeLexeme} className="flex items-center gap-2">
+            <div className="relative flex-1 sm:w-64">
+              <Search className="w-3.5 h-3.5 text-stone-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={customLexeme}
+                onChange={(e) => setCustomLexeme(e.target.value)}
+                placeholder="Inspect specific ancient term or root..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-stone-950 border border-stone-700 focus:border-amber-500 focus:outline-none text-xs text-stone-100 placeholder-stone-500"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={isAnalyzingLexeme || customLexeme.trim().length < 2}
+              className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:bg-stone-800 text-stone-100 disabled:text-stone-500 text-xs font-mono font-semibold shrink-0 transition-colors cursor-pointer"
+            >
+              {isAnalyzingLexeme ? 'Extracting...' : 'Extract Root'}
+            </button>
+          </form>
+        </div>
+      </div>
+
+      {error && (
+        <div className="p-3.5 rounded-xl bg-rose-950/40 border border-rose-800 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
+
+      {(isLoading || isAnalyzingLexeme) && visibleRoots.length === 0 ? (
+        <div className="rounded-xl border border-stone-800 bg-stone-900/70 p-8 flex items-center justify-center gap-3 text-xs font-mono text-amber-400">
+          <RefreshCw className="w-4 h-4 animate-spin" />
+          <span>Recovering diachronic philological strata...</span>
+        </div>
+      ) : (
+        <div
+          role="tabpanel"
+          aria-labelledby={`${tabIdPrefix}-${activeFilter}`}
+          className="grid grid-cols-1 md:grid-cols-2 gap-4"
+        >
+          {visibleRoots.map((lex, idx) => {
+            const badgeCls = STRATUM_BADGE[lex.stratum] || STRATUM_BADGE.Ancient;
+            const scholarUrl = `https://scholar.google.com/scholar?q=${encodeURIComponent(
+              lex.scholarQuery || `${lex.term} etymology philology`
+            )}`;
+
+            return (
+              <article
+                key={`${lex.term}-${idx}`}
+                className="rounded-xl border border-stone-800 bg-stone-900/75 p-5 flex flex-col justify-between space-y-4 shadow-lg"
+              >
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span
+                      className={`px-2 py-0.5 rounded border text-[10px] font-mono uppercase tracking-wider ${badgeCls}`}
+                    >
+                      {lex.stratum} Stratum
+                    </span>
+                    <span className="text-[11px] font-mono text-rose-400 font-semibold">
+                      {lex.driftDelta}
+                    </span>
+                  </div>
+
+                  <div>
+                    <h3 className="font-serif font-bold text-xl text-stone-100 leading-snug">
+                      {lex.term}
+                    </h3>
+                    <p className="text-xs font-mono text-stone-400 mt-0.5">
+                      {lex.period} · {lex.rootEtymology}
+                    </p>
+                  </div>
+
+                  <div className="p-3.5 rounded-lg bg-emerald-950/20 border border-emerald-800/40 space-y-1">
+                    <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-emerald-400 font-semibold">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Actual Contemporaneous Meaning (At That Time)</span>
+                    </div>
+                    <p className="text-xs sm:text-sm text-stone-200 leading-relaxed">
+                      {lex.originalMeaning}
+                    </p>
+                  </div>
+
+                  <div className="p-3.5 rounded-lg bg-amber-950/20 border border-amber-800/40 space-y-1">
+                    <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-amber-400 font-semibold">
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      <span>Later Generational Drift &amp; Vagueness</span>
+                    </div>
+                    <p className="text-xs sm:text-sm text-stone-300 leading-relaxed">
+                      {lex.modernDriftMeaning}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="pt-3 border-t border-stone-800 flex items-center justify-between text-[11px] font-mono text-stone-500">
+                  <span>Diachronic Philology Record</span>
+                  <a
+                    href={scholarUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-amber-400 hover:text-amber-300 transition-colors"
+                  >
+                    <span>Lexical Corpus</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+};

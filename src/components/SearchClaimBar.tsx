@@ -1,0 +1,314 @@
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  Search,
+  Globe,
+  Layers,
+  ArrowRight,
+  RefreshCw,
+  X,
+  Compass,
+  Sparkles,
+  MapPin,
+  BookOpen,
+  User,
+  Flame,
+  Scroll,
+} from 'lucide-react';
+import { ClaimCategory, OccultEntityType, SearchSuggestion } from '../types/prophecy';
+import { OCCULT_SEARCH_SUGGESTIONS } from '../data/searchSuggestions';
+
+interface SearchClaimBarProps {
+  onSearch: (query: string, category: ClaimCategory) => void;
+  onCrossVerify: (claim: string, category: ClaimCategory) => void;
+  isLoadingSearch: boolean;
+  isLoadingVerify: boolean;
+  selectedCategory: ClaimCategory;
+  onSelectCategory: (cat: ClaimCategory) => void;
+}
+
+export const SearchClaimBar: React.FC<SearchClaimBarProps> = ({
+  onSearch,
+  onCrossVerify,
+  isLoadingSearch,
+  isLoadingVerify,
+  selectedCategory,
+  onSelectCategory,
+}) => {
+  const [inputVal, setInputVal] = useState('');
+  const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  const searchContainerRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  // Auto-resize textarea smoothly as user types without any jitter or overlap
+  useEffect(() => {
+    if (textareaRef.current) {
+      textareaRef.current.style.height = 'auto';
+      const scrollHeight = textareaRef.current.scrollHeight;
+      textareaRef.current.style.height = `${Math.min(Math.max(scrollHeight, 60), 220)}px`;
+    }
+  }, [inputVal]);
+
+  // Close dropdown on click outside
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (searchContainerRef.current && !searchContainerRef.current.contains(e.target as Node)) {
+        setIsDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  // Filter suggestions only when there is typed text
+  const filteredSuggestions = inputVal.trim()
+    ? OCCULT_SEARCH_SUGGESTIONS.filter((s) => {
+        const q = inputVal.toLowerCase();
+        return (
+          s.title.toLowerCase().includes(q) ||
+          s.subtitle.toLowerCase().includes(q) ||
+          s.query.toLowerCase().includes(q) ||
+          s.entityType.toLowerCase().includes(q)
+        );
+      }).slice(0, 6)
+    : [];
+
+  const handleRunSearch = () => {
+    const q = inputVal.trim();
+    if (q.length >= 2 && !isLoadingSearch && !isLoadingVerify) {
+      setIsDropdownOpen(false);
+      onSearch(q, selectedCategory);
+    }
+  };
+
+  const handleRunCrossVerify = () => {
+    const q = inputVal.trim();
+    if (q.length >= 2 && !isLoadingVerify && !isLoadingSearch) {
+      setIsDropdownOpen(false);
+      onCrossVerify(q, selectedCategory);
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // Enter without Shift runs Search
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleRunSearch();
+    }
+  };
+
+  const handleSuggestionClick = (suggestion: SearchSuggestion) => {
+    setInputVal(suggestion.query);
+    setIsDropdownOpen(false);
+    onSearch(suggestion.query, suggestion.category);
+  };
+
+  const getEntityIcon = (type: OccultEntityType) => {
+    switch (type) {
+      case 'Mystical Figure':
+        return <User className="w-3.5 h-3.5 text-amber-400" />;
+      case 'Occult Process / Ritual':
+        return <Flame className="w-3.5 h-3.5 text-rose-400" />;
+      case 'Manuscript / Artifact':
+        return <Scroll className="w-3.5 h-3.5 text-sky-400" />;
+      case 'Entity / Spirit':
+        return <Sparkles className="w-3.5 h-3.5 text-purple-400" />;
+      case 'Mystical Concept':
+      default:
+        return <BookOpen className="w-3.5 h-3.5 text-emerald-400" />;
+    }
+  };
+
+  return (
+    <div className="space-y-3" ref={searchContainerRef}>
+      {/* Search Engine Header & Domain Selector */}
+      <div className="flex items-center justify-between flex-wrap gap-2 text-xs">
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 max-w-full">
+          <span className="text-stone-400 font-mono text-[11px] uppercase tracking-wider mr-1 flex items-center gap-1 shrink-0">
+            <Compass className="w-3.5 h-3.5 text-amber-400" />
+            Domain Focus:
+          </span>
+          {(
+            [
+              'Occult History',
+              'Scriptural Concept',
+              'Ancient Archaeology',
+              'Scientific Myth',
+            ] as ClaimCategory[]
+          ).map((cat) => (
+            <button
+              type="button"
+              key={cat}
+              onClick={() => onSelectCategory(cat)}
+              className={`px-3 py-1 rounded-md font-medium transition-colors whitespace-nowrap text-xs cursor-pointer ${
+                selectedCategory === cat
+                  ? 'bg-amber-600 text-stone-100 shadow-sm'
+                  : 'bg-stone-900/90 text-stone-400 hover:text-stone-200 border border-stone-800'
+              }`}
+            >
+              {cat}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-3 text-[11px] font-mono text-stone-400">
+          <span className="flex items-center gap-1 text-sky-400">
+            <Globe className="w-3.5 h-3.5" /> Google & Gemini Search
+          </span>
+          <span>·</span>
+          <span className="flex items-center gap-1 text-amber-400">
+            <Layers className="w-3.5 h-3.5" /> 4-Pillar Epistemic Verification
+          </span>
+        </div>
+      </div>
+
+      {/* Modern Collision-Free Universal Search Engine Box */}
+      <div className="relative">
+        <div className="w-full bg-stone-900 border-2 border-stone-700/90 hover:border-amber-500/60 focus-within:border-amber-500 focus-within:ring-2 focus-within:ring-amber-500/20 rounded-xl shadow-2xl transition-all overflow-hidden flex flex-col">
+          {/* Text Input Row: Text flows forward completely unobstructed */}
+          <div className="p-3.5 sm:p-4.5 flex items-start gap-3 bg-stone-900/95">
+            <div className="pt-1.5 text-amber-500 shrink-0">
+              <Search className="w-5 h-5" />
+            </div>
+
+            <textarea
+              ref={textareaRef}
+              rows={2}
+              value={inputVal}
+              onChange={(e) => {
+                setInputVal(e.target.value);
+                setIsDropdownOpen(true);
+              }}
+              onFocus={() => {
+                if (inputVal.trim()) setIsDropdownOpen(true);
+              }}
+              onKeyDown={handleKeyDown}
+              placeholder="Search any topic, myth, occult concept, figure, ritual, or ask anything (e.g. Tell me more about the baal jin, who was under control of Prophet Sulieman A.s)..."
+              disabled={isLoadingSearch || isLoadingVerify}
+              className="w-full bg-transparent text-stone-100 placeholder-stone-400 font-sans text-base sm:text-lg focus:outline-none resize-none leading-relaxed min-h-[60px]"
+            />
+
+            {inputVal && (
+              <button
+                type="button"
+                onClick={() => {
+                  setInputVal('');
+                  setIsDropdownOpen(false);
+                }}
+                className="p-1.5 text-stone-400 hover:text-stone-200 rounded-lg hover:bg-stone-800 transition-colors shrink-0 cursor-pointer"
+                title="Clear search text"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          {/* Action Row: Separated completely from text input so text NEVER collides with buttons */}
+          <div className="px-3.5 sm:px-4.5 py-3 bg-stone-950 border-t border-stone-800/90 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+            {/* Left side: Character count & shortcuts hint */}
+            <div className="flex items-center gap-2 text-[11px] font-mono text-stone-400">
+              <span>
+                Press{' '}
+                <kbd className="px-1.5 py-0.5 rounded bg-stone-800 text-stone-300 border border-stone-700 font-mono">
+                  Enter ↵
+                </kbd>{' '}
+                to Search
+              </span>
+              <span className="text-stone-600">·</span>
+              <span className="text-stone-400">{inputVal.length} chars</span>
+            </div>
+
+            {/* Right side: Two side-by-side buttons: "Search" and "Cross-Verify" */}
+            <div className="flex items-center gap-2.5 shrink-0">
+              {/* Button 1: Search (Google Search & Gemini Knowledge Synthesis) */}
+              <button
+                type="button"
+                onClick={handleRunSearch}
+                disabled={isLoadingSearch || isLoadingVerify || inputVal.trim().length < 2}
+                className="flex-1 sm:flex-initial px-5 py-2.5 bg-sky-600 hover:bg-sky-500 disabled:bg-stone-800 text-stone-100 disabled:text-stone-500 rounded-lg font-semibold text-xs tracking-wider uppercase transition-all flex items-center justify-center gap-2 shadow-md cursor-pointer disabled:cursor-not-allowed hover:shadow-sky-500/20"
+                title="Search Google web sources, recommended books, and Gemini knowledge briefing"
+              >
+                {isLoadingSearch ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin text-sky-200" />
+                    <span>Searching Google...</span>
+                  </>
+                ) : (
+                  <>
+                    <Globe className="w-4 h-4 text-sky-200" />
+                    <span>Search</span>
+                  </>
+                )}
+              </button>
+
+              {/* Button 2: Cross-Verify (4-Pillar Epistemic Verification) */}
+              <button
+                type="button"
+                onClick={handleRunCrossVerify}
+                disabled={isLoadingVerify || isLoadingSearch || inputVal.trim().length < 2}
+                className="flex-1 sm:flex-initial px-5 py-2.5 bg-amber-600 hover:bg-amber-500 disabled:bg-stone-800 text-stone-100 disabled:text-stone-500 rounded-lg font-semibold text-xs tracking-wider uppercase transition-all flex items-center justify-center gap-2 shadow-md cursor-pointer disabled:cursor-not-allowed hover:shadow-amber-500/20"
+                title="Cross-verify this inquiry across Scriptural, Historical, Academic Science, and Esoteric traditions"
+              >
+                {isLoadingVerify ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin text-amber-200" />
+                    <span>Auditing 4 Pillars...</span>
+                  </>
+                ) : (
+                  <>
+                    <Layers className="w-4 h-4 text-amber-200" />
+                    <span>Cross-Verify</span>
+                    <ArrowRight className="w-3.5 h-3.5 text-amber-200 hidden sm:inline" />
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Real-time Dynamic Autocomplete Dropdown (only shows when user types matching terms) */}
+        {isDropdownOpen && filteredSuggestions.length > 0 && (
+          <div className="absolute top-full left-0 right-0 mt-2 bg-stone-900 border border-stone-700 rounded-xl shadow-2xl z-50 overflow-hidden divide-y divide-stone-800/80 animate-in fade-in duration-150">
+            <div className="px-4 py-2 bg-stone-950/90 text-[10px] font-mono uppercase tracking-wider text-stone-400 flex items-center justify-between">
+              <span>Matching Research Entities ({filteredSuggestions.length})</span>
+              <span>Click to search</span>
+            </div>
+
+            <div className="max-h-72 overflow-y-auto">
+              {filteredSuggestions.map((suggestion, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => handleSuggestionClick(suggestion)}
+                  className="w-full px-4 py-3 text-left hover:bg-stone-800/80 transition-colors flex items-start gap-3 group cursor-pointer"
+                >
+                  <div className="p-2 rounded-lg bg-stone-950 border border-stone-800 shrink-0 mt-0.5 group-hover:border-amber-500/40">
+                    {getEntityIcon(suggestion.entityType)}
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-serif font-bold text-sm text-stone-100 group-hover:text-amber-300 transition-colors truncate">
+                        {suggestion.title}
+                      </span>
+                      <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-stone-950 text-stone-400 border border-stone-800 shrink-0">
+                        {suggestion.entityType}
+                      </span>
+                    </div>
+                    <p className="text-xs text-stone-400 font-sans line-clamp-1 mt-0.5">
+                      {suggestion.subtitle}
+                    </p>
+                    {suggestion.physicalLocationPreview && (
+                      <p className="text-[11px] font-mono text-amber-400/80 flex items-center gap-1 mt-1">
+                        <MapPin className="w-3 h-3 shrink-0" />
+                        <span className="truncate">Held at: {suggestion.physicalLocationPreview}</span>
+                      </p>
+                    )}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
