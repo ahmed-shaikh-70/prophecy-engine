@@ -10,6 +10,46 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
     quickKnowledgeSummary:
       'In Near Eastern religious history and comparative demonology, "Baal" (Northwest Semitic: Ba\'al, meaning "Lord/Master") was originally the chief storm and fertility deity of the ancient Canaanites and Phoenicians. In the centuries following the reign of King Solomon (Prophet Sulaiman A.S.), monotheistic biblical and late antique pseudepigraphic traditions (specifically The Testament of Solomon) polemicized rival Levantine deities into demonized entities, leading to the conflation of Ba\'al with "Beelzeboul" (Baal-Zebub, the prince of demons) and later "Bael" in Solomonic grimoires (Ars Goetia), depicted as subject to the signet ring of Solomon. In authentic Islamic scripture (Qur\'an Surah Saba 34:12–14 and Surah Sad 38:36–38), Prophet Sulaiman was granted sovereign dominion over the Jinn and rebellious Shayateen, though classical exegesis (Tafsir Ibn Kathir, Al-Tabari) strictly distinguishes historical Canaanite Ba\'al worship from the generic subjection of the Shayateen.',
     timestamp: '2026-10-01T07:35:00Z',
+    domainExpansion: {
+      academicVector:
+        'Levantine storm-deity epigraphy Ugaritic Baal cycle Solomonic historiography',
+      scripturalVector:
+        "Arabic root j-n-n Hebrew Strong's H1168 Ba'al Surah Saba 34:12-14 1 Kings 18",
+      manuscriptVector:
+        'Ras Shamra KTU 1.1-1.6 Louvre AO 16636 Harley MS 5596 Topkapi MS Ahmet III 100',
+      esotericVector:
+        'Testament of Solomon Beelzeboul Ars Goetia Bael Khatam Sulayman',
+      academicTerms: [
+        'Northwest Semitic epigraphy',
+        'Ugaritic Baal Hadad cult',
+        'Iron Age Levant syncretism',
+      ],
+      scripturalRootsAndStrongNumbers: [
+        'Arabic root j-n-n (ج-ن-ن)',
+        "Hebrew Strong's H1168 (Ba'al)",
+        'Surah Saba 34:12–14 & 2:102',
+      ],
+      manuscriptArtifactsAndShelfmarks: [
+        'Louvre AO 16636 (KTU 1.1–1.6)',
+        'BL Harley MS 5596',
+        'Topkapi Ahmet III 100',
+      ],
+      esotericMotifIndexCodes: [
+        'Stith Thompson Motif F400',
+        'Motif D2177 (Binding Spirits)',
+        'Ars Goetia Spirit #1 (Bael)',
+      ],
+    },
+    searchOptimizationTelemetry: {
+      isCuratedArchive: true,
+      hybridCandidatesFetched: 0,
+      bm25SparseWeight: 0.45,
+      denseVectorWeight: 0.55,
+      crossEncoderModel: 'Curated Static Archive',
+      noiseDiscardPercentage: null,
+      survivingPrecisionChunks: 5,
+      contextWindowRadiusParagraphs: 0,
+    },
     verdict: {
       epistemologicalStance: 'Syncretic Origin',
       confidenceScore: 94,
@@ -145,6 +185,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
               'The discovery of the Ras Shamra tablets in 1928 revolutionized biblical scholarship by providing direct, unmediated primary literature from the very Canaanite culture that surrounded ancient Israel. The texts demonstrate that titles later applied to Yahweh in Psalms ("he who rides upon the clouds") were originally standard poetic epithets of Ba\'al Hadad, reflecting shared Northwest Semitic poetic heritage.',
             translationNotes: 'Ugaritic: b\'l \'ilyn ("Most High Ba\'al"), rkb \'rpt ("Cloud Rider").',
             stance: 'Provides Context',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://doi.org/10.1163/ej.9789004153486.i-856',
             onlineSourceUrl: 'https://books.google.com/books?id=yZ0qBgAAQBAJ',
             sourcePlatform: 'Google Books / Brill Academic',
@@ -180,6 +221,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'This historical testimony from the late 1st century CE confirms that long before the compilation of medieval grimoires, the broader Greco-Roman world recognized King Solomon as the master archetype of divine authority over unseen spirits, bridging authentic scriptural wisdom into esoteric demonological folklore.',
             stance: 'Supports',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://www.perseus.tufts.edu/hopper/text?doc=Perseus:text:1999.01.0146:book=8:whiston+chapter=2:whiston+section=5',
             onlineSourceUrl: 'https://www.perseus.tufts.edu',
             sourcePlatform: 'Perseus Digital Library (Tufts University)',
@@ -216,6 +258,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
               'Classical exegetes note that the phrase "bi-idhni rabbihi" (by the permission of his Lord) is emphasized repeatedly to demonstrate that Sulaiman\'s power was purely an authentic prophetic miracle from the Creator, rather than an esoteric formula. The incident of the woodworm (dabbat al-ard) served to liberate ordinary human onlookers from the superstition that Jinn possessed divine or omniscient powers.',
             translationNotes: 'Arabic: wa-mina l-jinni man ya\'malu bayna yadayhi bi-idhni rabbihi.',
             stance: 'Supports',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://quran.com/34/12-14',
             onlineSourceUrl: 'https://quran.com/34',
             sourcePlatform: 'Quran.com Canonical Database',
@@ -238,6 +281,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'Ibn Kathir explicitly discusses the Jewish lore (Isra\'iliyyat) that claimed a demon named Sakhr stole Solomon\'s ring and sat on his throne for forty days, warning that while some historical stories were transmitted by earlier narrators, Muslims must evaluate them against the Quranic safeguard that prophets are protected from demonic usurpation of revelation.',
             stance: 'Provides Context',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://archive.org/details/TafsirIbnKathir_201602',
             onlineSourceUrl: 'https://archive.org',
             sourcePlatform: 'Internet Archive Classical Islamic Corpus',
@@ -273,6 +317,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'In chapter 6 of the text, Beelzeboul laments that an angelic virtue named Emmanuel will ultimately bind him, illustrating how the old Northwest Semitic storm-god had been completely reassigned into a Christianized cosmic drama of demonic defeat.',
             stance: 'Supports',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://sacred-texts.com/chr/testsol.htm',
             onlineSourceUrl: 'https://sacred-texts.com',
             sourcePlatform: 'Sacred Texts Archive / British Library',
@@ -379,6 +424,46 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
     quickKnowledgeSummary:
       'The Jinn are an ancient Near Eastern category of invisible, smokeless-fire entities whose characteristics were codified in 7th-century Islamic scripture, but whose ancestral behavioral archetypes directly derive from pre-Islamic Arabian desert folklore and Mesopotamian demonological traditions (the Akkadian Utukku and Gallû demons). Modern cognitive anthropology models the phenomenon as Hypersensitive Agency Detection (HADD) amidst sensory isolation in desert environments.',
     timestamp: '2026-10-01T04:00:00Z',
+    domainExpansion: {
+      academicVector:
+        'pre-Islamic Arabian animism Palmyrene epigraphy HADD cognitive anthropology',
+      scripturalVector:
+        'Arabic triliteral root j-n-n Surah Al-Jinn 72:1-6 Surah Al-Hijr 15:27',
+      manuscriptVector:
+        "Utukku Lemnutu BM K.2507 BnF Arabe 2782 Al-Jahiz Ayasofya MS 2798",
+      esotericVector:
+        "Mesopotamian Sebittu steppes Ginnaye tutelary spirits Shams al-Ma'arif",
+      academicTerms: [
+        'Cognitive agency detection (HADD)',
+        'Palmyrene & Safaitic epigraphy',
+        'Comparative Semitic demonology',
+      ],
+      scripturalRootsAndStrongNumbers: [
+        'Arabic root j-n-n (to conceal)',
+        "Palmyrene Aramaic gny' (Ginnayē)",
+        'Surah Al-Jinn 72:1–15',
+      ],
+      manuscriptArtifactsAndShelfmarks: [
+        'British Museum K.2507 + K.3168',
+        'BnF MS Arabe 2782',
+        'Süleymaniye Ayasofya MS 2798',
+      ],
+      esotericMotifIndexCodes: [
+        'Stith Thompson Motif F400 (Spirits)',
+        'Akkadian Utukku / Sebittu taxonomy',
+        'Seven Planetary Jinn Kings (Wafq)',
+      ],
+    },
+    searchOptimizationTelemetry: {
+      isCuratedArchive: true,
+      hybridCandidatesFetched: 0,
+      bm25SparseWeight: 0.45,
+      denseVectorWeight: 0.55,
+      crossEncoderModel: 'Curated Static Archive',
+      noiseDiscardPercentage: null,
+      survivingPrecisionChunks: 6,
+      contextWindowRadiusParagraphs: 0,
+    },
     verdict: {
       epistemologicalStance: 'Syncretic Origin',
       confidenceScore: 88,
@@ -468,6 +553,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
               'Throughout the northern Syrian desert and down the incense routes, travelers erected limestone altars to localized protective genii. When the monotheistic expansion subordinated localized pantheons under a solitary divine creator, these tutelary beings could no longer receive sacrifices as deities. Consequently, their ontological status was demoted from benign protectors to mischievous or demonic wilderness inhabitants that wander outside city walls.',
             translationNotes: 'From Palmyrene Aramaic gny\' (tutelary deity), cognate to Classical Arabic Jinn.',
             stance: 'Supports',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://doi.org/10.4324/9780203455685',
             onlineSourceUrl: 'https://books.google.com/books?id=0gU9DwAAQBAJ',
             sourcePlatform: 'Google Books / Routledge Academic',
@@ -489,6 +575,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'In evolutionary psychology, the Hypersensitive Agency Detection Device (HADD) confers an adaptive survival advantage: assuming a rustle in the grass is a sentient predator or enemy costs very little, whereas mistaking a predator for harmless wind can be fatal. In expansive, featureless desert landscapes where shadows lengthen dramatically and thermal winds create vortex dust devils, human agency detection fires continuously, generating shared cultural folklore of unseen invisible beings inhabiting the dunes.',
             stance: 'Provides Context',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'Semantic Scholar Corpus ID: 142825424',
             onlineSourceUrl: 'https://archive.org/details/religionexplaine00boye',
             sourcePlatform: 'Internet Archive / Semantic Scholar',
@@ -525,6 +612,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
               'The bilingual Sumerian-Akkadian incantation specifically addresses seven categories of entities (Sebittu) that wander the open steppe outside city fortifications. The ritual instructions prescribe placing baked clay dog figurines and burying them under the house threshold while chanting in Sumerian, a practice that directly anticipated the threshold protection amulets and dog-demon associations prevalent in pre-Islamic Arabian and early Semitic demonology.',
             translationNotes: 'Akkadian: u₂-tuk-ku lem-nu-tu₂ ina ṣēri šubatsu ("the evil utukku whose dwelling is the steppe").',
             stance: 'Provides Context',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://www.britishmuseum.org/collection/object/W_K-2507',
             onlineSourceUrl: 'https://cdli.mpiwg-berlin.mpg.de/artifacts/383168',
             sourcePlatform: 'Cuneiform Digital Library Initiative (CDLI) / British Museum',
@@ -548,6 +636,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'Al-Jahiz details that Bedouin travelers believed desert whirlwinds were the horses of the Jinn and that anyone travelling through the desolate regions of Rub al-Khali risked encountering the Si\'lat (a shapeshifting female demon that lured riders off the track by mimicking human cries). He categorizes these beliefs as products of acute auditory sensory distortion under conditions of loneliness and thirst.',
             stance: 'Supports',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'Open Library OL23485741M',
             onlineSourceUrl: 'https://gallica.bnf.fr/ark:/12148/btv1b84061805',
             sourcePlatform: 'BnF Gallica Digital / Open Library',
@@ -585,6 +674,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
               'Verses 4–6 of the same surah explicitly reprimand the pre-Islamic practice of seeking sanctuary with wilderness jinn: "And there were men from among mankind who used to seek refuge with men from the jinn, so they only increased them in burden and terror." This represents the decisive break between pagan animistic propitiation and monotheistic sovereignty.',
             translationNotes: 'Arabic: qul ūḥiya ilayya annahu stama‘a nafarun mina l-jinni.',
             stance: 'Supports',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://quran.com/72/1-3',
             onlineSourceUrl: 'https://quran.com/72',
             sourcePlatform: 'Quran.com Canonical Database',
@@ -619,6 +709,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'The grimoire provides intricate magic square diagrams (Wafq) corresponding to numerical gematria values (Abjad). The practitioner was instructed to fast for three days, write the seal with saffron ink on virgin parchment under specific lunar mansions, and invoke the planetary spirit to achieve earthly influence or discover buried treasures.',
             stance: 'Provides Context',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://sacred-texts.com/grim/index.htm',
             onlineSourceUrl: 'https://archive.org/details/shams-al-maarif-al-kubra',
             sourcePlatform: 'Internet Archive Sacred Texts Corpus',
@@ -715,6 +806,46 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
     quickKnowledgeSummary:
       'Hermes Trismegistus ("Thrice-Greatest Hermes") is a syncretic Greco-Egyptian deity-figure blending the Hellenic god Hermes (messenger, psychopomp) with the Egyptian god Thoth (deity of wisdom, hieroglyphs, and measurement). Historical critical scholarship proves he was not a living historical prophet, but a pseudepigraphic persona under whose name Hellenistic pagan philosophers in Roman Egypt (1st–3rd century CE) authored the Hermetic Corpus (Corpus Hermeticum) and the legendary Emerald Tablet (Tabula Smaragdina).',
     timestamp: '2026-10-01T05:00:00Z',
+    domainExpansion: {
+      academicVector:
+        'Greco-Egyptian Hermetic syncretism Casaubon philological dating Nag Hammadi Codex VI',
+      scripturalVector:
+        'Thoth Djehuty Greek Trismegistos Genesis 5:24 Surah Maryam 19:56-57 Idris',
+      manuscriptVector:
+        'Parisinus Graecus 1227 BnF Arabe 2250 Keynes MS 28 Vaticanus Graecus 237',
+      esotericVector:
+        'Tabula Smaragdina As above so below Rosicrucian alchemy Kybalion',
+      academicTerms: [
+        'Alexandrian Hellenistic philology',
+        'Casaubon 1614 textual criticism',
+        'Nag Hammadi Coptic Hermetica',
+      ],
+      scripturalRootsAndStrongNumbers: [
+        'Greek Trismegistos (Thrice-Greatest)',
+        'Egyptian aa aa aa (Djehuty/Thoth)',
+        'Arabic Lawḥ al-Zumurrud',
+      ],
+      manuscriptArtifactsAndShelfmarks: [
+        'BnF Parisinus Graecus 1227',
+        'BnF MS Arabe 2250 (Balīnās)',
+        'Cambridge Keynes MS 28 (Newton)',
+      ],
+      esotericMotifIndexCodes: [
+        'Tabula Smaragdina Axiom',
+        'Prisca Theologia lineage',
+        'Telestikē & Hermetic Gnosis',
+      ],
+    },
+    searchOptimizationTelemetry: {
+      isCuratedArchive: true,
+      hybridCandidatesFetched: 0,
+      bm25SparseWeight: 0.45,
+      denseVectorWeight: 0.55,
+      crossEncoderModel: 'Curated Static Archive',
+      noiseDiscardPercentage: null,
+      survivingPrecisionChunks: 4,
+      contextWindowRadiusParagraphs: 0,
+    },
     verdict: {
       epistemologicalStance: 'Syncretic Origin',
       confidenceScore: 95,
@@ -803,6 +934,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'For over a century following Ficino\'s 1471 translation, Renaissance intellectuals considered Hermes the supreme pagan prophet (Prisca Theologia) whose writings foretold Christian doctrines. Casaubon showed that the biblical echoes were not prophetic foresight, but retrospective borrowing by Alexandrian Gnostic and Platonic writers living in the 2nd and 3rd centuries.',
             stance: 'Refutes',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://doi.org/10.1017/CBO9780511707292',
             onlineSourceUrl: 'https://books.google.com/books?id=0s5DAAAAcAAJ',
             sourcePlatform: 'Google Books / Cambridge Digital Archive',
@@ -838,6 +970,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
               'This Arabic translation served as the direct archetype for all subsequent Latin translations in medieval Europe. The text synthesizes Stoic pneumatic cosmology with Aristotelian elemental qualities and Alexandrian metallurgy, presenting the emerald plate as the condensed key to the generation of all metals and the elixir of health.',
             translationNotes: 'Arabic: Ḥaqqun lā šakka fīhi... Inna l-a‘lā mina l-asfali wa l-asfala mina l-a‘lā.',
             stance: 'Supports',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://gallica.bnf.fr/ark:/12148/btv1b10035882w',
             onlineSourceUrl: 'https://gallica.bnf.fr',
             sourcePlatform: 'Bibliothèque nationale de France (Gallica)',
@@ -873,6 +1006,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'Augustine was instrumental in shaping the double-edged European attitude toward Hermeticism: admiratio for its quasi-monotheistic theological insights alongside deep suspicion regarding its magical theurgic practices (telestikē) of drawing spiritual entities into inanimate statues.',
             stance: 'Provides Context',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://www.perseus.tufts.edu/hopper/text?doc=Perseus:text:1999.02.0106',
             onlineSourceUrl: 'https://www.perseus.tufts.edu',
             sourcePlatform: 'Perseus Digital Library (Tufts University)',
@@ -908,6 +1042,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'Newton\'s alchemical manuscripts, unseen by the public until the Sotheby\'s auction of 1936, revealed that Newton spent over thirty years conducting secret laboratory experiments in his Trinity College crucible, attempting to isolate the "philosophic mercurial spirit" which he believed permeated the universe and governed celestial mechanics.',
             stance: 'Supports',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://webapp1.dlib.indiana.edu/newton/reference/emerald.do',
             onlineSourceUrl: 'https://cudl.lib.cam.ac.uk/view/MS-KEYNES-00028/1',
             sourcePlatform: 'Cambridge University Digital Library / The Newton Project',
@@ -997,6 +1132,46 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
     quickKnowledgeSummary:
       'Dr. John Dee (1527–1608/9), court astrologer, mathematician, and scientific adviser to Queen Elizabeth I, partnered with scryer Edward Kelley between 1582 and 1589 to conduct spiritualist "actions" with angels. Kelley gazed into a polished Aztec obsidian mirror and crystal shews-stone, transcribing the "Enochian" language (Angelic script) with its unique grammar, alphabet, and 48 Calls. Modern material analysis proved the mirror was an Aztec artifact brought to Europe following the Spanish conquest of Mexico.',
     timestamp: '2026-10-01T06:00:00Z',
+    domainExpansion: {
+      academicVector:
+        'Aztec Pachuca obsidian XRF archaeometry Elizabethan conlang phonology',
+      scripturalVector:
+        'Genesis 5:24 Enoch Exodus 28:30 Urim and Thummim Daemonologie 1597',
+      manuscriptVector:
+        'British Museum 1966,1001.1 BL Sloane MS 3188 & 3191 BM MLA 1916,0704.1',
+      esotericVector:
+        'Enochian 48 Angelic Calls Sigillum Dei Aemeth Golden Dawn Watchtowers',
+      academicTerms: [
+        'Portable XRF obsidian sourcing',
+        'Constructed language (conlang) syntax',
+        'Renaissance natural philosophy',
+      ],
+      scripturalRootsAndStrongNumbers: [
+        'Nahuatl Tezcatlipoca (Smoking Mirror)',
+        'Biblical Patriarch Enoch (Gen 5:24)',
+        'Urim and Thummim (Exod 28:30)',
+      ],
+      manuscriptArtifactsAndShelfmarks: [
+        'BM Accession 1966,1001.1',
+        'BL Sloane MS 3188 & 3191',
+        'BM MLA 1916,0704.1 (Sigillum)',
+      ],
+      esotericMotifIndexCodes: [
+        'Claves Angelicae (48 Enochian Calls)',
+        'Sigillum Dei Aemeth diagram',
+        'Golden Dawn Watchtowers & 30 Aethyrs',
+      ],
+    },
+    searchOptimizationTelemetry: {
+      isCuratedArchive: true,
+      hybridCandidatesFetched: 0,
+      bm25SparseWeight: 0.45,
+      denseVectorWeight: 0.55,
+      crossEncoderModel: 'Curated Static Archive',
+      noiseDiscardPercentage: null,
+      survivingPrecisionChunks: 4,
+      contextWindowRadiusParagraphs: 0,
+    },
     verdict: {
       epistemologicalStance: 'Syncretic Origin',
       confidenceScore: 92,
@@ -1084,6 +1259,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'Tezcatlipoca, the supreme Aztec deity of divination, destiny, and the night sky, was symbolized by an obsidian smoking mirror through which he peered into human hearts. Dee, unaware of the specific Aztec deity, valued black obsidian for its high optical reflectiveness and sensory deprivation properties, illustrating how Mesoamerican sacred technology was assimilated into Christian angelology.',
             stance: 'Supports',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://doi.org/10.15184/aqy.2021.132',
             onlineSourceUrl: 'https://www.cambridge.org/core/journals/antiquity/article/mirror-of-john-dee',
             sourcePlatform: 'Cambridge University Press / Antiquity Journal',
@@ -1119,6 +1295,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'Dee recorded these sessions with forensic meticulousness, noting the exact hour, meteorological conditions, Kelley\'s physical demeanor, and the precise words heard in auditory hallucinations or seen inside the reflective surface of the mineral.',
             stance: 'Supports',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://www.bl.uk/collection-items/john-dees-spiritual-diaries',
             onlineSourceUrl: 'https://www.bl.uk',
             sourcePlatform: 'The British Library Digitized Manuscripts',
@@ -1154,6 +1331,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'Following the death of Queen Elizabeth I in 1603, King James took the throne and refused Dee royal patronage, leaving Dee to spend his final years in poverty at Mortlake, selling off his beloved library to buy bread.',
             stance: 'Refutes',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://archive.org/details/daemonologieinfe00jame',
             onlineSourceUrl: 'https://archive.org',
             sourcePlatform: 'Internet Archive Early English Books Online',
@@ -1188,6 +1366,7 @@ export const CURATED_DOSSIERS: ProphecyReport[] = [
             extendedContextWindow:
               'The Golden Dawn constructed elaborate four-colored Enochian Tablets of the Watchtowers (Earth, Air, Fire, Water) and trained adepts in traveling in the spirit vision into the pyramid cells of the tables, establishing Enochian as the pinnacle of Western ceremonial occultism.',
             stance: 'Supports',
+            verificationStatus: 'Curated Archive',
             urlOrArchiveRef: 'https://sacred-texts.com/oto/index.htm',
             onlineSourceUrl: 'https://sacred-texts.com',
             sourcePlatform: 'Sacred Texts Archive',

@@ -1,13 +1,135 @@
+import logging
+import re
+from typing import List
+
 from google.genai import types
 
 from .config import get_fast_model, get_genai_client, with_retry
 from .schemas import (
     CrossLinguisticExpansion,
-    GeneralSearchSummary,
     IntentRouterResponse,
-    SourceLink,
     SubQueries,
 )
+
+logger = logging.getLogger(__name__)
+
+_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "are",
+        "but",
+        "not",
+        "you",
+        "all",
+        "can",
+        "had",
+        "her",
+        "was",
+        "one",
+        "our",
+        "out",
+        "has",
+        "his",
+        "how",
+        "its",
+        "may",
+        "now",
+        "see",
+        "way",
+        "who",
+        "did",
+        "what",
+        "when",
+        "where",
+        "why",
+        "with",
+        "from",
+        "that",
+        "this",
+        "they",
+        "have",
+        "been",
+        "were",
+        "will",
+        "would",
+        "there",
+        "their",
+        "about",
+        "into",
+        "more",
+        "some",
+        "than",
+        "then",
+        "them",
+        "these",
+        "those",
+        "tell",
+        "true",
+        "false",
+        "claim",
+        "verify",
+    }
+)
+
+
+def _extract_topic_terms(prompt: str, max_terms: int = 6) -> List[str]:
+    cleaned = re.sub(r"\s+", " ", (prompt or "").strip())
+    tokens = re.findall(r"[A-Za-z0-9'-]{3,}", cleaned)
+    seen: set[str] = set()
+    terms: List[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in _STOPWORDS or low in seen:
+            continue
+        seen.add(low)
+        terms.append(tok)
+        if len(terms) >= max_terms:
+            break
+    if not terms and cleaned:
+        terms = [cleaned[:80]]
+    return terms
+
+
+def build_default_sub_queries(prompt: str) -> SubQueries:
+    """Derive neutral, topic-agnostic 4-pillar search vectors directly from prompt."""
+    base = re.sub(r"\s+", " ", (prompt or "").strip())
+    return SubQueries(
+        academic_literature=f"{base} peer-reviewed historiography archaeology anthropology",
+        historical_manuscripts=f"{base} primary manuscript archive codex inscription",
+        scriptural_texts=f"{base} canonical scripture textual commentary philology",
+        esoteric_origins=f"{base} comparative folklore mythology motif tradition",
+    )
+
+
+def build_default_expansion(prompt: str) -> CrossLinguisticExpansion:
+    """Derive neutral cross-linguistic expansion metadata directly from prompt."""
+    base = re.sub(r"\s+", " ", (prompt or "").strip())
+    terms = _extract_topic_terms(base)
+    anchor = " ".join(terms[:4]) if terms else base[:80]
+    return CrossLinguisticExpansion(
+        academic_terminology=(
+            [f"{anchor} historiography", f"{anchor} comparative anthropology"]
+            if anchor
+            else []
+        ),
+        scriptural_roots_and_concordance=(
+            [f"{anchor} lexical etymology", f"{anchor} canonical commentary"]
+            if anchor
+            else []
+        ),
+        manuscript_codices_and_artifacts=(
+            [f"{anchor} archival witness", f"{anchor} primary manuscript"]
+            if anchor
+            else []
+        ),
+        esoteric_folklore_motifs=(
+            [f"{anchor} comparative folklore", f"{anchor} symbolic tradition"]
+            if anchor
+            else []
+        ),
+    )
 
 
 def route_intent(prompt: str) -> IntentRouterResponse:
@@ -20,16 +142,16 @@ def route_intent(prompt: str) -> IntentRouterResponse:
     system_instruction = """
     You are an NLU Zero-Shot Intent Router and Cross-Linguistic Domain-Mapping Prompter for the Prophecy Engine.
     Analyze the user prompt and route it to one of two execution paths:
-    1. GENERAL_SEARCH: For simple, factual, or non-evaluative queries (e.g., "What is the capital of France?", "Explain how transformer models work", "Who is baal jin").
-    2. PROPHECY_EVALUATION: For claims, myths, esoteric topics, scriptural questions, or historical controversies that require multi-pillar verification (e.g., "Did Jinn originate in ancient Mesopotamian demonology?").
+    1. GENERAL_SEARCH: ONLY for simple, factual, or technical queries unrelated to historical, mythological, esoteric, or scriptural subjects (e.g., "What is the capital of France?", "Explain how transformer models work").
+    2. PROPHECY_EVALUATION: For any claims, myths, esoteric topics, scriptural questions, or queries about historical, mythological, esoteric, or scriptural figures, entities, artifacts, or controversies that require multi-pillar verification.
 
     CRITICAL DOMAIN-SPECIFIC QUERY EXPANSION (WHEN PROPHECY_EVALUATION):
-    Standard keyword searches fail in academic databases (e.g., searching "Jinn fire origin" returns nothing unless mapped to "combustion plasma physics" or "pre-Islamic Arabian animism anthropology").
+    Standard keyword searches fail in academic databases unless mapped to technical scholarly vocabulary.
     Therefore, you MUST populate BOTH `sub_queries` and `domain_vocabulary_mapping` across these 4 specialized vectors:
     - Academic (`academic_literature` & `academic_terminology`): Translate colloquial/mythic terms into peer-reviewed archaeological, anthropological, philological, geological, or physics terminology.
-    - Scriptural (`scriptural_texts` & `scriptural_roots_and_concordance`): Generate exact linguistic root words (Arabic triliteral roots like j-n-n / b-'-l, Hebrew Strong's Concordance numbers like H1168 / H8163, Greek lemmas, and exact canonical chapter:verse citations like Surah 15:27 or 1 Kings 18).
-    - Manuscript (`historical_manuscripts` & `manuscript_codices_and_artifacts`): Generate names of specific ancient artifacts, cuneiform tablets, codices, and museum accession numbers/shelfmarks (e.g., Enuma Elish, Utukku Lemnutu, Dead Sea Scrolls 4Q510, British Museum BM 38283, Sloane MS 3847).
-    - Esoteric/Folklore (`esoteric_origins` & `esoteric_folklore_motifs`): Generate folkloric motif classifications including Stith Thompson Motif Index codes (e.g., A1010 "Deluge", F400 "Spirits and Demons", D2177 "Binding spirits") and classical grimoire lineages.
+    - Scriptural (`scriptural_texts` & `scriptural_roots_and_concordance`): Generate exact linguistic root words (triliteral roots, Strong's Concordance numbers, Greek/Hebrew/Latin/Arabic lemmas, and exact canonical chapter:verse citations relevant to the prompt).
+    - Manuscript (`historical_manuscripts` & `manuscript_codices_and_artifacts`): Generate names of specific documented ancient artifacts, tablets, codices, inscriptions, and museum shelfmarks relevant to the prompt.
+    - Esoteric/Folklore (`esoteric_origins` & `esoteric_folklore_motifs`): Generate folkloric motif classifications including Stith Thompson Motif Index codes and classical ritual/grimoire lineages relevant to the prompt.
 
     Return strict JSON matching the schema provided.
     """
@@ -52,13 +174,15 @@ def route_intent(prompt: str) -> IntentRouterResponse:
             if response.text:
                 return IntentRouterResponse.model_validate_json(response.text)
         except Exception as exc:
-            print(f"Router fallback triggered: {exc}")
+            logger.warning("Router fallback triggered: %s", exc)
 
-    # Deterministic fallback with cross-linguistic expansion if API key is missing or failed
+    # Neutral, topic-agnostic deterministic fallback if API key is missing or failed
+    low = (prompt or "").lower()
     is_evaluative = any(
-        w in prompt.lower()
-        for w in [
+        w in low
+        for w in (
             "did ",
+            "who ",
             "origin",
             "betray",
             "verify",
@@ -69,84 +193,34 @@ def route_intent(prompt: str) -> IntentRouterResponse:
             "cuneiform",
             "flood",
             "deluge",
-            "jinn",
-            "baal",
-            "hermes",
-            "dee",
-            "enochian",
-        ]
+            "scripture",
+            "scriptural",
+            "history",
+            "historical",
+            "artifact",
+            "inscription",
+            "ritual",
+            "legend",
+            "folklore",
+            "prophecy",
+            "prophet",
+            "spirit",
+            "deity",
+            "religion",
+            "occult",
+            "esoteric",
+            "etymology",
+            "archaeology",
+        )
     )
     if is_evaluative:
         return IntentRouterResponse(
             execution_path="PROPHECY_EVALUATION",
-            sub_queries=SubQueries(
-                academic_literature=f"{prompt} Near Eastern cognitive anthropology archaeological epigraphy",
-                historical_manuscripts=f"{prompt} cuneiform tablet Enuma Elish British Museum BM 38283 Sloane MS",
-                scriptural_texts=f"{prompt} Arabic triliteral root Hebrew Strong's Concordance canonical exegesis",
-                esoteric_origins=f"{prompt} Stith Thompson Motif Index F400 A1010 Testament of Solomon grimoire",
-            ),
-            domain_vocabulary_mapping=CrossLinguisticExpansion(
-                academic_terminology=[
-                    "pre-Islamic Arabian animism anthropology",
-                    "Ancient Near Eastern comparative epigraphy",
-                    "combustion plasma physics / smokeless fire thermodynamics",
-                ],
-                scriptural_roots_and_concordance=[
-                    "Arabic triliteral root j-n-n (ج-ن-ن - to conceal/veil)",
-                    "Northwest Semitic root b-ʿ-l (Strong's H1168 Ba'al)",
-                    "Qur'an Surah 15:27, Surah 34:12-14, Surah 55:15",
-                ],
-                manuscript_codices_and_artifacts=[
-                    "Utukku Lemnutu Cuneiform Tablets (British Museum BM 38283)",
-                    "Ugaritic Baal Cycle Tablets (Ras Shamra KTU 1.1-1.6)",
-                    "Dead Sea Scrolls 4Q510-4Q511 (Songs of the Sage)",
-                ],
-                esoteric_folklore_motifs=[
-                    "Stith Thompson Motif Index F400 (Spirits and Demons)",
-                    "Stith Thompson Motif Index D2177 (Magical confinement of spirits)",
-                    "Stith Thompson Motif Index A1010 (Deluge / World Cataclysm)",
-                ],
-            ),
+            sub_queries=build_default_sub_queries(prompt),
+            domain_vocabulary_mapping=build_default_expansion(prompt),
         )
 
     return IntentRouterResponse(
         execution_path="GENERAL_SEARCH",
         general_query=prompt,
-    )
-
-
-def generate_general_search_summary(query: str) -> GeneralSearchSummary:
-    """
-    Generates a concise summary for GENERAL_SEARCH queries without inventing URLs.
-    """
-    prompt = f"""
-    You are the Gemini Knowledge Briefing assistant for Prophecy Engine.
-    The user searched for: "{query}"
-
-    Provide a clear, objective summary ("summary") explaining what the subject is, how it developed historically, and its scholarly/archival context.
-    Return an empty list [] for "sources" — do NOT invent or fabricate external URLs.
-    """
-    client = get_genai_client()
-    if client is not None:
-        try:
-            response = with_retry(
-                lambda: client.models.generate_content(
-                    model=get_fast_model(),
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=GeneralSearchSummary,
-                        temperature=0.25,
-                    ),
-                )
-            )
-            if response.text:
-                parsed = GeneralSearchSummary.model_validate_json(response.text)
-                return GeneralSearchSummary(summary=parsed.summary, sources=[])
-        except Exception as exc:
-            print(f"General search summary fallback triggered: {exc}")
-
-    return GeneralSearchSummary(
-        summary=f"Summary overview for '{query}': no live web sources were supplied to ground external links.",
-        sources=[],
     )

@@ -1,6 +1,8 @@
+import logging
 import math
 import os
 import re
+import threading
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +12,7 @@ import chromadb
 from chromadb.utils import embedding_functions
 from google.genai import types
 
-from .config import get_genai_client, get_reasoning_model, with_retry
+from .config import get_genai_client, get_model_chain, with_retry
 from .schemas import (
     InflatedContextChunk,
     PipelineOptimizationStats,
@@ -26,9 +28,22 @@ from .search_adapters import (
     search_semantic_scholar,
 )
 
-# Optional local Cross-Encoder model (BAAI/bge-reranker-large) lazy loader
+logger = logging.getLogger(__name__)
+
+# Optional local Cross-Encoder model (BAAI/bge-reranker-large) thread-safe lazy loader
+_CROSS_ENCODER_LOCK = threading.Lock()
 _CROSS_ENCODER_MODEL = None
 _CROSS_ENCODER_NAME = "Token-Overlap Heuristic"
+_CROSS_ENCODER_LOAD_ATTEMPTED = False
+
+
+def _reset_cross_encoder_state() -> None:
+    """Reset cached cross-encoder singleton state (primarily for unit tests)."""
+    global _CROSS_ENCODER_MODEL, _CROSS_ENCODER_NAME, _CROSS_ENCODER_LOAD_ATTEMPTED
+    with _CROSS_ENCODER_LOCK:
+        _CROSS_ENCODER_MODEL = None
+        _CROSS_ENCODER_NAME = "Token-Overlap Heuristic"
+        _CROSS_ENCODER_LOAD_ATTEMPTED = False
 
 
 def _tokenize_bm25(text: str) -> List[str]:
@@ -47,6 +62,73 @@ def _sanitize_chroma_metadata(meta: Dict[str, Any]) -> Dict[str, Any]:
         else:
             clean[str(k)] = str(v)
     return clean
+
+
+def _normalize_doi(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if not val:
+        return ""
+    val = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", val)
+    val = re.sub(r"^doi:\s*", "", val)
+    return val.strip()
+
+
+def _normalize_url(raw: Any) -> str:
+    return str(raw or "").strip().rstrip("/").lower()
+
+
+def _normalize_title(raw: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(raw or "").lower()).strip()
+
+
+def _doc_richness(doc: RagDocument) -> Tuple[int, int, int]:
+    meta = doc.metadata or {}
+    is_ft = 1 if bool(meta.get("is_full_text")) else 0
+    n_paras = len(doc.paragraphs or [])
+    n_chars = len(doc.content or "")
+    return (is_ft, n_paras, n_chars)
+
+
+def _deduplicate_documents(docs: List[RagDocument]) -> List[RagDocument]:
+    """
+    Deduplicate RagDocuments across adapters by normalized DOI, normalized URL,
+    and normalized title, always retaining the richer document.
+    """
+    deduped: List[RagDocument] = []
+    doi_map: Dict[str, int] = {}
+    url_map: Dict[str, int] = {}
+    title_map: Dict[str, int] = {}
+
+    for doc in docs:
+        meta = doc.metadata or {}
+        norm_doi = _normalize_doi(meta.get("doi"))
+        norm_url = _normalize_url(meta.get("url"))
+        norm_title = _normalize_title(meta.get("title"))
+
+        match_idx: Optional[int] = None
+        if norm_doi and norm_doi in doi_map:
+            match_idx = doi_map[norm_doi]
+        elif norm_url and norm_url in url_map:
+            match_idx = url_map[norm_url]
+        elif norm_title and norm_title in title_map:
+            match_idx = title_map[norm_title]
+
+        if match_idx is None:
+            idx = len(deduped)
+            deduped.append(doc)
+        else:
+            idx = match_idx
+            if _doc_richness(doc) > _doc_richness(deduped[idx]):
+                deduped[idx] = doc
+
+        if norm_doi:
+            doi_map.setdefault(norm_doi, idx)
+        if norm_url:
+            url_map.setdefault(norm_url, idx)
+        if norm_title:
+            title_map.setdefault(norm_title, idx)
+
+    return deduped
 
 
 def compute_bm25_sparse_scores(
@@ -172,19 +254,27 @@ def hybrid_search_rrf(
 ) -> List[Tuple[int, float]]:
     """
     Optimization 2C: Hybrid Search Pipeline combining BM25 (Sparse) and Dense Vector scores
-    via Reciprocal Rank Fusion (RRF) + weighted linear combination.
+    via normalized Reciprocal Rank Fusion (RRF) + bounded weighted linear combination in [0.0, 1.0].
     """
     n = len(bm25_scores)
+    if n == 0:
+        return []
+
     bm25_ranked = sorted(range(n), key=lambda i: bm25_scores[i], reverse=True)
     dense_ranked = sorted(range(n), key=lambda i: dense_scores[i], reverse=True)
 
     bm25_rank_map = {idx: rank + 1 for rank, idx in enumerate(bm25_ranked)}
     dense_rank_map = {idx: rank + 1 for rank, idx in enumerate(dense_ranked)}
 
+    max_rrf = 2.0 / (rrf_k + 1.0)
     hybrid_list: List[Tuple[int, float]] = []
     for i in range(n):
         rrf = (1.0 / (rrf_k + bm25_rank_map[i])) + (1.0 / (rrf_k + dense_rank_map[i]))
-        blended = round(0.45 * bm25_scores[i] + 0.55 * dense_scores[i] + (rrf * 15.0), 4)
+        norm_rrf = rrf / max_rrf
+        blended = round(
+            0.35 * bm25_scores[i] + 0.45 * dense_scores[i] + 0.20 * norm_rrf, 4
+        )
+        blended = min(1.0, max(0.0, blended))
         hybrid_list.append((i, blended))
 
     hybrid_list.sort(key=lambda x: x[1], reverse=True)
@@ -198,10 +288,10 @@ def cross_encoder_rerank_and_prune(
     discard_ratio: float = 0.85,
 ) -> Tuple[List[Tuple[int, float, float]], str]:
     """
-    Optimization 3: Cross-Encoder Re-Ranking with honest fallback label.
-    Uses local BAAI/bge-reranker-large when cached/available; otherwise uses Token-Overlap Heuristic.
+    Optimization 3: Cross-Encoder Re-Ranking with thread-safe one-time load and honest fallback.
+    Uses local BAAI/bge-reranker-large when cached/available; otherwise permanently uses Token-Overlap Heuristic.
     """
-    global _CROSS_ENCODER_MODEL, _CROSS_ENCODER_NAME
+    global _CROSS_ENCODER_MODEL, _CROSS_ENCODER_NAME, _CROSS_ENCODER_LOAD_ATTEMPTED
 
     if not candidate_indices:
         return [], "None (0 candidates)"
@@ -209,20 +299,42 @@ def cross_encoder_rerank_and_prune(
     pairs = [(claim, all_chunks_meta[idx]["paragraph_text"]) for idx, _ in candidate_indices]
     ce_scores: List[float] = []
 
-    try:
-        if _CROSS_ENCODER_MODEL is None:
-            from sentence_transformers import CrossEncoder  # type: ignore
+    model = _CROSS_ENCODER_MODEL
+    if model is None and not _CROSS_ENCODER_LOAD_ATTEMPTED:
+        with _CROSS_ENCODER_LOCK:
+            if _CROSS_ENCODER_MODEL is None and not _CROSS_ENCODER_LOAD_ATTEMPTED:
+                _CROSS_ENCODER_LOAD_ATTEMPTED = True
+                try:
+                    from sentence_transformers import CrossEncoder  # type: ignore
 
-            local_only = os.getenv("ALLOW_MODEL_DOWNLOAD") != "1"
-            _CROSS_ENCODER_MODEL = CrossEncoder(
-                "BAAI/bge-reranker-large",
-                local_files_only=local_only,
-            )
-        raw_preds = _CROSS_ENCODER_MODEL.predict(pairs)
-        _CROSS_ENCODER_NAME = "BAAI/bge-reranker-large"
-        ce_scores = [round(1.0 / (1.0 + math.exp(-float(s))), 4) for s in raw_preds]
-    except Exception:
-        _CROSS_ENCODER_NAME = "Token-Overlap Heuristic"
+                    local_only = os.getenv("ALLOW_MODEL_DOWNLOAD") != "1"
+                    _CROSS_ENCODER_MODEL = CrossEncoder(
+                        "BAAI/bge-reranker-large",
+                        local_files_only=local_only,
+                    )
+                    _CROSS_ENCODER_NAME = "BAAI/bge-reranker-large"
+                except Exception as exc:
+                    logger.info(
+                        "Cross-Encoder unavailable (%s); sticking to Token-Overlap Heuristic.",
+                        exc,
+                    )
+                    _CROSS_ENCODER_MODEL = None
+                    _CROSS_ENCODER_NAME = "Token-Overlap Heuristic"
+        model = _CROSS_ENCODER_MODEL
+
+    reranker_label = "Token-Overlap Heuristic"
+    if model is not None:
+        try:
+            raw_preds = model.predict(pairs)
+            reranker_label = "BAAI/bge-reranker-large"
+            _CROSS_ENCODER_NAME = reranker_label
+            ce_scores = [round(1.0 / (1.0 + math.exp(-float(s))), 4) for s in raw_preds]
+        except Exception as exc:
+            logger.warning("Cross-Encoder predict failed (%s); falling back to heuristic.", exc)
+            ce_scores = []
+
+    if not ce_scores:
+        reranker_label = "Token-Overlap Heuristic"
         claim_tokens = set(_tokenize_bm25(claim))
         for idx, hybrid_score in candidate_indices:
             para = all_chunks_meta[idx]["paragraph_text"]
@@ -240,7 +352,7 @@ def cross_encoder_rerank_and_prune(
     scored_candidates.sort(key=lambda x: x[2], reverse=True)
 
     keep_count = max(1, math.ceil(len(scored_candidates) * (1.0 - discard_ratio)))
-    return scored_candidates[:keep_count], _CROSS_ENCODER_NAME
+    return scored_candidates[:keep_count], reranker_label
 
 
 def inflate_context_window(
@@ -274,7 +386,8 @@ def inflate_context_window(
 
 def fetch_all_sources_parallel(sub_queries: SubQueries) -> List[RagDocument]:
     """
-    Executes the 4 domain-expanded sub-queries in parallel against live scholarly & open-access APIs.
+    Executes the 4 domain-expanded sub-queries in parallel against live scholarly & open-access APIs
+    and deduplicates documents by normalized DOI, URL, and title (keeping the richer record).
     """
     all_docs: List[RagDocument] = []
 
@@ -314,16 +427,18 @@ def fetch_all_sources_parallel(sub_queries: SubQueries) -> List[RagDocument]:
         for fut in futures:
             try:
                 all_docs.extend(fut.result())
-            except Exception:
+            except Exception as exc:
+                logger.warning("Parallel adapter future failed: %s", exc)
                 continue
 
-    return all_docs
+    return _deduplicate_documents(all_docs)
 
 
 def execute_ephemeral_rag(
     claim: str,
     docs: List[RagDocument],
     sub_queries: SubQueries,
+    synthesize_verdict: bool = True,
 ) -> RagVerdict:
     """
     Executes the 4-Stage Optimized Retrieval & Ephemeral RAG Pipeline on genuine fetched documents.
@@ -439,6 +554,20 @@ def execute_ephemeral_rag(
         reranker_model=reranker_name,
     )
 
+    telemetry_summary = (
+        f"Retrieved Epistemic Telemetry for '{claim}': Evaluated {total_evaluated} hybrid "
+        f"(BM25 + Dense Vector) candidates across {len(docs)} deduplicated sources with {reranker_name}, "
+        f"pruning {actual_discard_pct}% low-relevance chunks across {surviving_count} surviving precision passages."
+    )
+
+    if not synthesize_verdict:
+        return RagVerdict(
+            stance_verdict=telemetry_summary,
+            context_used=retrieved_contexts,
+            inflated_chunks=inflated_chunks,
+            optimization_stats=stats,
+        )
+
     context_str = "\n\n====================\n\n".join(retrieved_contexts)
     synthesis_prompt = f"""
     You are an expert epistemic evaluator for the Prophecy Engine.
@@ -455,23 +584,26 @@ def execute_ephemeral_rag(
     3. Cite the specific sources, manuscripts, or linguistic roots present in the retrieved windows.
     """
 
-    try:
-        client = get_genai_client()
-        if client is None:
-            raise RuntimeError("GEMINI_API_KEY is not set.")
-        response = with_retry(
-            lambda: client.models.generate_content(
-                model=get_reasoning_model(),
-                contents=synthesis_prompt,
-                config=types.GenerateContentConfig(temperature=0.2),
-            )
-        )
-        verdict_text = response.text or "Synthesis completed from retrieved context windows."
-    except Exception:
-        verdict_text = (
-            f"Epistemic Verdict for '{claim}': Evaluated {total_evaluated} hybrid (BM25 + Dense Vector) candidates "
-            f"with {reranker_name}, pruning {actual_discard_pct}% low-relevance chunks across {surviving_count} surviving passages."
-        )
+    verdict_text = ""
+    client = get_genai_client()
+    if client is not None:
+        for model_name in get_model_chain(prefer_reasoning=True):
+            try:
+                response = with_retry(
+                    lambda m=model_name: client.models.generate_content(
+                        model=m,
+                        contents=synthesis_prompt,
+                        config=types.GenerateContentConfig(temperature=0.2),
+                    )
+                )
+                if response.text:
+                    verdict_text = response.text
+                    break
+            except Exception as exc:
+                logger.warning("RAG synthesis (%s) failed: %s", model_name, exc)
+
+    if not verdict_text:
+        verdict_text = telemetry_summary
 
     return RagVerdict(
         stance_verdict=verdict_text,
@@ -481,11 +613,20 @@ def execute_ephemeral_rag(
     )
 
 
-def run_evaluation_pipeline(claim: str, sub_queries: SubQueries) -> RagVerdict:
+def run_evaluation_pipeline(
+    claim: str,
+    sub_queries: SubQueries,
+    synthesize_verdict: bool = True,
+) -> RagVerdict:
     """
     Main entry point for Module 2:
     1. Fetch real sources in parallel using the 4 domain-expanded search vectors.
     2. Execute Hybrid Search (BM25 + Dense) + Reranker + Context Window Inflation (+/- 2 paragraphs).
     """
     docs = fetch_all_sources_parallel(sub_queries)
-    return execute_ephemeral_rag(claim, docs, sub_queries)
+    return execute_ephemeral_rag(
+        claim,
+        docs,
+        sub_queries,
+        synthesize_verdict=synthesize_verdict,
+    )

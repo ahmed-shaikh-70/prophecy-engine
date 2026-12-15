@@ -19,6 +19,9 @@ import {
   FollowUpSourceLink,
   VerifiedChatCitation,
 } from '../types/prophecy';
+import { apiFetch, extractApiError } from '../utils/apiClient';
+import { sanitizeHttpUrl } from '../utils/sanitizeUrl';
+import { SafeMarkdown } from './SafeMarkdown';
 
 interface FollowUpChatEngineProps {
   reportId: string;
@@ -32,16 +35,6 @@ interface FollowUpChatEngineProps {
   onNewSession: () => void;
   onClearSession: (sessionId: string) => void;
   onOpenDrawer: () => void;
-}
-
-function isSafeHttpUrl(url?: string): boolean {
-  if (!url) return false;
-  try {
-    const parsed = new URL(url.trim());
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
 }
 
 export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
@@ -61,16 +54,23 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const messages = activeSession.messages;
 
+  // Abort any in-flight /api/v1/chat request when switching sessions or unmounting
   useEffect(() => {
+    setIsLoading(false);
     setChatError(null);
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
   }, [activeSession.id]);
 
   useEffect(() => {
-    if (messages.length > 0) {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    if (messages.length > 0 && messagesEndRef.current?.scrollIntoView) {
+      messagesEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
   }, [messages.length, isLoading]);
 
@@ -84,6 +84,10 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
   const handleSendQuestion = async (questionText?: string) => {
     const q = (questionText ?? inputQuestion).trim();
     if (!q || isLoading) return;
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     const targetSessionId = activeSession.id;
     const userMsg: FollowUpChatMessage = {
@@ -103,9 +107,10 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
     setChatError(null);
 
     try {
-      const response = await fetch('/api/v1/chat', {
+      const response = await apiFetch('/api/v1/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           reportId,
           topicOrClaim: activeTopic,
@@ -120,26 +125,47 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
         }),
       });
 
+      if (controller.signal.aborted) return;
+
       if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(
-          errData.detail || errData.error || `Chat request failed (${response.status})`
+        const msg = await extractApiError(
+          response,
+          `Chat request failed (${response.status})`
         );
+        throw new Error(msg);
       }
 
-      const data = await response.json();
-      const answerText = typeof data === 'string' ? data : data.answer || data.reply || '';
-      const rawSources = Array.isArray(data?.sources) ? data.sources : [];
+      const data: unknown = await response.json();
+      if (controller.signal.aborted) return;
+
+      const payload =
+        typeof data === 'string'
+          ? { answer: data, sources: [] as unknown[] }
+          : (data as { answer?: string; reply?: string; sources?: unknown[] } | null) ?? {};
+
+      const answerText =
+        typeof data === 'string'
+          ? data
+          : String(payload.answer || payload.reply || '');
+      const rawSources = Array.isArray(payload.sources) ? payload.sources : [];
       const safeSources: FollowUpSourceLink[] = rawSources
-        .map((s: any) => ({
-          title: String(s?.title || '').trim(),
-          url: String(s?.url || '').trim(),
-          sourceName: String(s?.sourceName || s?.source_name || 'Verified Source').trim(),
-          interpretationNote: String(
-            s?.interpretationNote || s?.interpretation_note || ''
-          ).trim(),
-        }))
-        .filter((s: FollowUpSourceLink) => Boolean(s.title) && isSafeHttpUrl(s.url));
+        .map((raw) => {
+          const s = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+          const safeUrl = sanitizeHttpUrl(
+            typeof s.url === 'string' ? s.url : undefined
+          );
+          return {
+            title: String(s.title || '').trim(),
+            url: safeUrl || '',
+            sourceName: String(
+              s.sourceName || s.source_name || 'Verified Source'
+            ).trim(),
+            interpretationNote: String(
+              s.interpretationNote || s.interpretation_note || ''
+            ).trim(),
+          };
+        })
+        .filter((s: FollowUpSourceLink) => Boolean(s.title) && Boolean(s.url));
 
       const assistantMsg: FollowUpChatMessage = {
         id: `assistant-${Date.now()}`,
@@ -150,18 +176,37 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
       };
 
       onAppendMessage(targetSessionId, assistantMsg);
-    } catch (err: any) {
+    } catch (err: unknown) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        (typeof err === 'object' &&
+          err !== null &&
+          'name' in err &&
+          (err as { name?: unknown }).name === 'AbortError')
+      ) {
+        return;
+      }
       console.error('Follow-up chat error:', err);
-      setChatError(err.message || 'Unable to generate follow-up response. Please try again.');
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Unable to generate follow-up response. Please try again.';
+      setChatError(message);
     } finally {
-      setIsLoading(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setIsLoading(false);
+      }
     }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      handleSendQuestion();
+      void handleSendQuestion();
     }
   };
 
@@ -236,7 +281,7 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
             key={idx}
             type="button"
             disabled={isLoading}
-            onClick={() => handleSendQuestion(promptText)}
+            onClick={() => void handleSendQuestion(promptText)}
             className="px-3 py-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-800 hover:border-amber-600/50 text-xs text-stone-300 hover:text-amber-200 whitespace-nowrap transition-all cursor-pointer disabled:opacity-50"
           >
             {promptText}
@@ -282,9 +327,10 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
                       Prophecy Engine Assistant
                     </span>
                   </div>
-                  <div className="text-sm sm:text-base text-stone-200 font-sans leading-relaxed whitespace-pre-wrap break-words">
-                    {msg.content}
-                  </div>
+                  <SafeMarkdown
+                    content={msg.content}
+                    className="text-sm sm:text-base text-stone-200 font-sans leading-relaxed"
+                  />
                   {msg.sources && msg.sources.length > 0 && (
                     <div className="pt-3 border-t border-stone-800/90 space-y-2">
                       <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-emerald-400">
@@ -292,30 +338,53 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
                         <span>Verified Sources</span>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {msg.sources.map((src, idx) => (
-                          <a
-                            key={`${msg.id}-src-${idx}`}
-                            href={src.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="p-2.5 rounded-lg bg-stone-950/80 border border-stone-800 hover:border-amber-600/60 transition-colors flex flex-col justify-between gap-1 group"
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <span className="text-xs font-semibold text-stone-100 group-hover:text-amber-300 line-clamp-1">
-                                {src.title}
+                        {msg.sources.map((src, idx) => {
+                          const safeHref = sanitizeHttpUrl(src.url);
+                          if (!safeHref) {
+                            return (
+                              <div
+                                key={`${msg.id}-src-${idx}`}
+                                className="p-2.5 rounded-lg bg-stone-950/80 border border-stone-800 flex flex-col justify-between gap-1"
+                              >
+                                <span className="text-xs font-semibold text-stone-100 line-clamp-1">
+                                  {src.title}
+                                </span>
+                                <span className="text-[10px] font-mono text-amber-400/90 truncate">
+                                  {src.sourceName}
+                                </span>
+                                {src.interpretationNote && (
+                                  <span className="text-[11px] text-stone-400 line-clamp-2 leading-snug">
+                                    {src.interpretationNote}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          }
+                          return (
+                            <a
+                              key={`${msg.id}-src-${idx}`}
+                              href={safeHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="p-2.5 rounded-lg bg-stone-950/80 border border-stone-800 hover:border-amber-600/60 transition-colors flex flex-col justify-between gap-1 group"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="text-xs font-semibold text-stone-100 group-hover:text-amber-300 line-clamp-1">
+                                  {src.title}
+                                </span>
+                                <ExternalLink className="w-3 h-3 text-stone-500 group-hover:text-amber-400 shrink-0 mt-0.5" />
+                              </div>
+                              <span className="text-[10px] font-mono text-amber-400/90 truncate">
+                                {src.sourceName}
                               </span>
-                              <ExternalLink className="w-3 h-3 text-stone-500 group-hover:text-amber-400 shrink-0 mt-0.5" />
-                            </div>
-                            <span className="text-[10px] font-mono text-amber-400/90 truncate">
-                              {src.sourceName}
-                            </span>
-                            {src.interpretationNote && (
-                              <span className="text-[11px] text-stone-400 line-clamp-2 leading-snug">
-                                {src.interpretationNote}
-                              </span>
-                            )}
-                          </a>
-                        ))}
+                              {src.interpretationNote && (
+                                <span className="text-[11px] text-stone-400 line-clamp-2 leading-snug">
+                                  {src.interpretationNote}
+                                </span>
+                              )}
+                            </a>
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -335,7 +404,10 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
 
         {/* Error Banner */}
         {chatError && (
-          <div className="p-3 rounded-lg bg-rose-950/50 border border-rose-800 text-xs text-rose-200">
+          <div
+            role="alert"
+            className="p-3 rounded-lg bg-rose-950/50 border border-rose-800 text-xs text-rose-200"
+          >
             {chatError}
           </div>
         )}
@@ -352,13 +424,14 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
             onChange={(e) => setInputQuestion(e.target.value)}
             onKeyDown={handleKeyDown}
             disabled={isLoading}
+            aria-label="Follow-up question"
             placeholder={`Ask a specific follow-up question about "${activeTopic.slice(0, 40)}${activeTopic.length > 40 ? '...' : ''}"...`}
             className="w-full px-4 py-3 rounded-lg bg-stone-900 border border-stone-700 focus:border-amber-500 focus:outline-none text-sm text-stone-100 placeholder-stone-500 font-sans"
           />
         </div>
         <button
           type="button"
-          onClick={() => handleSendQuestion()}
+          onClick={() => void handleSendQuestion()}
           disabled={isLoading || inputQuestion.trim().length < 2}
           className="px-5 py-3 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:bg-stone-800 text-stone-100 disabled:text-stone-500 font-semibold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer disabled:cursor-not-allowed shrink-0 shadow-md"
         >

@@ -11,13 +11,24 @@ import { feature } from 'topojson-client';
 import type { GeometryCollection, Topology } from 'topojson-specification';
 import worldAtlas from 'world-atlas/countries-110m.json';
 import { PhysicalManuscriptLocation } from '../types/prophecy';
+import { sanitizeHttpUrl } from '../utils/sanitizeUrl';
 
 interface ManuscriptMapLocatorProps {
   locations: PhysicalManuscriptLocation[];
 }
 
+interface ProjectedMarker {
+  loc: PhysicalManuscriptLocation;
+  rawX: number;
+  rawY: number;
+  displayX: number;
+  displayY: number;
+  clustered: boolean;
+}
+
 const MAP_WIDTH = 960;
 const MAP_HEIGHT = 460;
+const CLUSTER_RADIUS_PX = 14;
 
 export const ManuscriptMapLocator: React.FC<ManuscriptMapLocatorProps> = ({ locations }) => {
   const [selectedLocId, setSelectedLocId] = useState<string>(locations[0]?.id || '');
@@ -51,15 +62,109 @@ export const ManuscriptMapLocator: React.FC<ManuscriptMapLocatorProps> = ({ loca
     };
   }, []);
 
-  if (!locations || locations.length === 0) return null;
-
-  const filteredLocations =
-    activePillarFilter === 'all'
+  const filteredLocations = useMemo(() => {
+    if (!locations || locations.length === 0) return [];
+    return activePillarFilter === 'all'
       ? locations
       : locations.filter((l) => l.associatedPillar === activePillarFilter);
+  }, [locations, activePillarFilter]);
+
+  const projectedMarkers = useMemo<ProjectedMarker[]>(() => {
+    const rawPoints: { loc: PhysicalManuscriptLocation; rawX: number; rawY: number }[] = [];
+    for (const loc of filteredLocations) {
+      const projected = projection([loc.longitude, loc.latitude]);
+      if (!projected) continue;
+      rawPoints.push({ loc, rawX: projected[0], rawY: projected[1] });
+    }
+
+    const visited = new Array<boolean>(rawPoints.length).fill(false);
+    const result: ProjectedMarker[] = [];
+
+    for (let i = 0; i < rawPoints.length; i++) {
+      if (visited[i]) continue;
+      const queue = [i];
+      visited[i] = true;
+      const clusterIndices: number[] = [];
+
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        clusterIndices.push(current);
+        for (let j = 0; j < rawPoints.length; j++) {
+          if (visited[j]) continue;
+          const dist = Math.hypot(
+            rawPoints[current].rawX - rawPoints[j].rawX,
+            rawPoints[current].rawY - rawPoints[j].rawY
+          );
+          if (dist <= CLUSTER_RADIUS_PX) {
+            visited[j] = true;
+            queue.push(j);
+          }
+        }
+      }
+
+      clusterIndices.sort((a, b) => a - b);
+
+      if (clusterIndices.length === 1) {
+        const p = rawPoints[clusterIndices[0]];
+        result.push({
+          loc: p.loc,
+          rawX: p.rawX,
+          rawY: p.rawY,
+          displayX: Math.max(24, Math.min(MAP_WIDTH - 24, p.rawX)),
+          displayY: Math.max(20, Math.min(MAP_HEIGHT - 20, p.rawY)),
+          clustered: false,
+        });
+      } else {
+        const cx =
+          clusterIndices.reduce((sum, itemIdx) => sum + rawPoints[itemIdx].rawX, 0) /
+          clusterIndices.length;
+        const cy =
+          clusterIndices.reduce((sum, itemIdx) => sum + rawPoints[itemIdx].rawY, 0) /
+          clusterIndices.length;
+
+        clusterIndices.forEach((pointIdx, idx) => {
+          const p = rawPoints[pointIdx];
+          const ring = Math.floor(idx / 6);
+          const itemsInRing = Math.min(6, clusterIndices.length - ring * 6);
+          const radius = 12 + 4 * ring;
+          const angleOffset = ring % 2 === 1 ? Math.PI / Math.max(itemsInRing, 1) : 0;
+          const angle =
+            (2 * Math.PI * (idx % 6)) / Math.max(itemsInRing, 1) +
+            angleOffset -
+            Math.PI / 2;
+
+          result.push({
+            loc: p.loc,
+            rawX: p.rawX,
+            rawY: p.rawY,
+            displayX: Math.max(
+              24,
+              Math.min(MAP_WIDTH - 24, cx + radius * Math.cos(angle))
+            ),
+            displayY: Math.max(
+              20,
+              Math.min(MAP_HEIGHT - 20, cy + radius * Math.sin(angle))
+            ),
+            clustered: true,
+          });
+        });
+      }
+    }
+
+    return result;
+  }, [filteredLocations, projection]);
+
+  if (!locations || locations.length === 0) return null;
 
   const selectedLoc =
     filteredLocations.find((l) => l.id === selectedLocId) || filteredLocations[0] || null;
+
+  const safeGoogleMapsUrl = selectedLoc
+    ? sanitizeHttpUrl(selectedLoc.googleMapsUrl)
+    : undefined;
+  const safeDigitalScanUrl = selectedLoc
+    ? sanitizeHttpUrl(selectedLoc.digitalScanUrl)
+    : undefined;
 
   const getPillarColor = (pillar: string) => {
     switch (pillar) {
@@ -95,7 +200,7 @@ export const ManuscriptMapLocator: React.FC<ManuscriptMapLocatorProps> = ({ loca
           <button
             type="button"
             onClick={() => setActivePillarFilter('all')}
-            className={`px-2.5 py-1 rounded text-xs transition-colors whitespace-nowrap font-medium ${
+            className={`px-2.5 py-1 rounded text-xs transition-colors whitespace-nowrap font-medium cursor-pointer ${
               activePillarFilter === 'all'
                 ? 'bg-amber-600 text-stone-100'
                 : 'text-stone-400 hover:text-stone-200'
@@ -108,7 +213,7 @@ export const ManuscriptMapLocator: React.FC<ManuscriptMapLocatorProps> = ({ loca
               type="button"
               key={p}
               onClick={() => setActivePillarFilter(p)}
-              className={`px-2.5 py-1 rounded text-xs capitalize transition-colors whitespace-nowrap font-medium ${
+              className={`px-2.5 py-1 rounded text-xs capitalize transition-colors whitespace-nowrap font-medium cursor-pointer ${
                 activePillarFilter === p
                   ? 'bg-amber-600 text-stone-100'
                   : 'text-stone-400 hover:text-stone-200'
@@ -151,15 +256,31 @@ export const ManuscriptMapLocator: React.FC<ManuscriptMapLocatorProps> = ({ loca
               />
             ))}
           </g>
+          {/* Dashed leader lines for declustered nearby markers */}
+          <g>
+            {projectedMarkers
+              .filter((m) => m.clustered)
+              .map((m) => (
+                <g key={`leader-${m.loc.id}`}>
+                  <line
+                    x1={m.rawX}
+                    y1={m.rawY}
+                    x2={m.displayX}
+                    y2={m.displayY}
+                    stroke="rgba(251, 191, 36, 0.55)"
+                    strokeWidth={1.1}
+                    strokeDasharray="2.5 2.5"
+                  />
+                  <circle cx={m.rawX} cy={m.rawY} r={2.2} fill="rgba(251, 191, 36, 0.8)" />
+                </g>
+              ))}
+          </g>
         </svg>
 
-        {/* Filtered Geolocation Markers Projected via d3-geo */}
-        {filteredLocations.map((loc) => {
-          const projected = projection([loc.longitude, loc.latitude]);
-          if (!projected) return null;
-          const [px, py] = projected;
-          const xPct = (px / MAP_WIDTH) * 100;
-          const yPct = (py / MAP_HEIGHT) * 100;
+        {/* Filtered Geolocation Markers Projected via d3-geo (declustered when overlapping) */}
+        {projectedMarkers.map(({ loc, displayX, displayY }) => {
+          const xPct = (displayX / MAP_WIDTH) * 100;
+          const yPct = (displayY / MAP_HEIGHT) * 100;
           const isSelected = selectedLoc?.id === loc.id;
 
           return (
@@ -168,10 +289,10 @@ export const ManuscriptMapLocator: React.FC<ManuscriptMapLocatorProps> = ({ loca
               key={loc.id}
               onClick={() => setSelectedLocId(loc.id)}
               style={{
-                left: `${Math.max(3, Math.min(97, xPct))}%`,
-                top: `${Math.max(5, Math.min(95, yPct))}%`,
+                left: `${xPct}%`,
+                top: `${yPct}%`,
               }}
-              className="absolute -translate-x-1/2 -translate-y-1/2 group z-20 focus:outline-none cursor-pointer"
+              className="absolute -translate-x-1/2 -translate-y-1/2 group z-20 rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 cursor-pointer"
               title={`${loc.institutionName} (${loc.city}, ${loc.country})`}
               aria-label={`Inspect ${loc.institutionName} in ${loc.city}, ${loc.country}`}
             >
@@ -190,7 +311,7 @@ export const ManuscriptMapLocator: React.FC<ManuscriptMapLocatorProps> = ({ loca
                 </div>
               </div>
 
-              <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 hidden group-hover:block bg-stone-950 text-stone-200 text-[10px] font-mono px-2 py-1 rounded border border-stone-700 whitespace-nowrap shadow-xl z-40">
+              <div className="pointer-events-none absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 hidden group-hover:block group-focus-visible:block bg-stone-950 text-stone-200 text-[10px] font-mono px-2 py-1 rounded border border-stone-700 whitespace-nowrap shadow-xl z-40">
                 <span className="text-amber-400 font-semibold">{loc.institutionName}</span>
                 <span className="text-stone-400 block">
                   {loc.city}, {loc.country}
@@ -211,7 +332,8 @@ export const ManuscriptMapLocator: React.FC<ManuscriptMapLocatorProps> = ({ loca
         {/* Map Legend */}
         <div className="absolute bottom-2 left-3 text-[10px] font-mono text-stone-400 bg-stone-950/85 px-2.5 py-1 rounded border border-stone-800/80">
           <span>
-            Natural Earth TopoJSON · Showing {filteredLocations.length} of {locations.length} repositories
+            Natural Earth TopoJSON · Showing {filteredLocations.length} of {locations.length}{' '}
+            repositories
           </span>
         </div>
       </div>
@@ -246,20 +368,22 @@ export const ManuscriptMapLocator: React.FC<ManuscriptMapLocatorProps> = ({ loca
             </div>
 
             {/* Direct Google Maps & Scan Links */}
-            <div className="flex items-center gap-2 shrink-0">
-              <a
-                href={selectedLoc.googleMapsUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-stone-100 text-xs font-semibold rounded-lg transition-colors font-sans shadow-sm"
-              >
-                <Navigation className="w-3.5 h-3.5" />
-                <span>View on Google Maps</span>
-              </a>
-
-              {selectedLoc.digitalScanUrl && (
+            <div className="flex items-center gap-2 shrink-0 flex-wrap">
+              {safeGoogleMapsUrl && (
                 <a
-                  href={selectedLoc.digitalScanUrl}
+                  href={safeGoogleMapsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-stone-100 text-xs font-semibold rounded-lg transition-colors font-sans shadow-sm"
+                >
+                  <Navigation className="w-3.5 h-3.5" />
+                  <span>View on Google Maps</span>
+                </a>
+              )}
+
+              {safeDigitalScanUrl && (
+                <a
+                  href={safeDigitalScanUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-stone-200 text-xs font-medium rounded-lg transition-colors border border-stone-700"
@@ -297,7 +421,8 @@ export const ManuscriptMapLocator: React.FC<ManuscriptMapLocatorProps> = ({ loca
         </div>
       ) : (
         <div className="p-4 rounded-xl bg-stone-950/60 border border-stone-800 text-xs font-mono text-stone-400 text-center">
-          No archival repositories match the selected pillar filter. Select "All Archives" to view all locations.
+          No archival repositories match the selected pillar filter. Select "All Archives" to view
+          all locations.
         </div>
       )}
 

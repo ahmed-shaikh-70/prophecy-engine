@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { History, Milestone, Compass, ArrowRight, BookOpen, Clock } from 'lucide-react';
+import { History, Clock } from 'lucide-react';
 import { TimelineNode } from '../types/prophecy';
 
 interface InteractiveTimelineProps {
@@ -45,6 +45,7 @@ export const InteractiveTimeline: React.FC<InteractiveTimelineProps> = ({ timeli
             const isSelected = selectedNodeIndex === index;
             return (
               <button
+                type="button"
                 key={index}
                 onClick={() => setSelectedNodeIndex(index)}
                 className={`p-3 rounded-lg border text-left transition-all group flex flex-col justify-between ${

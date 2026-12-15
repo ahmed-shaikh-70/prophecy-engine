@@ -111,6 +111,39 @@
   background: var(--slider-thumb-color);
 }
 
+/* Native Top-Layer Dialog Containment */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Top-Layer Accessible Centered Modal (<dialog>) */
+.prophecy-modal-dialog {
+  margin: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  max-width: calc(100dvw - 2rem);
+  max-height: calc(100dvh - 2rem);
+  overflow: visible;
+}
+
+.prophecy-modal-dialog[open] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.prophecy-modal-dialog::backdrop {
+  background: rgb(0 0 0 / 0.8);
+  backdrop-filter: blur(4px);
+}
+
 /* Top-Layer Accessible Slide-Over Chat Drawer (<dialog>) */
 .chat-drawer-dialog {
   inset: 0;

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { X, Plus, Trash2, MessageSquare, ArrowRight } from 'lucide-react';
 import { ChatSession } from '../types/prophecy';
 
@@ -24,6 +24,21 @@ export const ChatHistoryDrawer: React.FC<ChatHistoryDrawerProps> = ({
   onClearAll,
 }) => {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const headingId = useId();
+  const startedInsideRef = useRef(false);
+  const dismissedThisTurnRef = useRef(false);
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
+
+  const requestClose = () => {
+    if (dismissedThisTurnRef.current) return;
+    dismissedThisTurnRef.current = true;
+    queueMicrotask(() => {
+      dismissedThisTurnRef.current = false;
+    });
+    onClose();
+  };
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -31,24 +46,50 @@ export const ChatHistoryDrawer: React.FC<ChatHistoryDrawerProps> = ({
 
     if (isOpen && !dialog.open) {
       dialog.showModal();
+      closeButtonRef.current?.focus();
     } else if (!isOpen && dialog.open) {
       dialog.close();
     }
   }, [isOpen]);
 
+  const handlePointerStart = (
+    e: React.PointerEvent<HTMLDialogElement> | React.MouseEvent<HTMLDialogElement>
+  ) => {
+    startedInsideRef.current = e.target !== dialogRef.current;
+  };
+
   return (
     <dialog
       ref={dialogRef}
-      aria-label="Researcher Chat History Drawer"
+      aria-labelledby={headingId}
       className="chat-drawer-dialog"
+      {...({ closedby: 'any' } as Record<string, string>)}
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        requestClose();
       }}
+      onClose={() => {
+        if (isOpenRef.current) {
+          requestClose();
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && !e.defaultPrevented) {
+          e.preventDefault();
+          e.stopPropagation();
+          requestClose();
+        }
+      }}
+      onPointerDown={handlePointerStart}
+      onMouseDown={handlePointerStart}
       onClick={(e) => {
-        // Light-dismiss when clicking the ::backdrop (hits the <dialog> itself outside .chat-drawer-sheet)
+        if (startedInsideRef.current) {
+          startedInsideRef.current = false;
+          return;
+        }
+        // Light-dismiss when clicking the ::backdrop area (hits the <dialog> itself outside .chat-drawer-sheet)
         if (e.target === dialogRef.current) {
-          onClose();
+          requestClose();
         }
       }}
     >
@@ -57,14 +98,15 @@ export const ChatHistoryDrawer: React.FC<ChatHistoryDrawerProps> = ({
         <div className="p-4 border-b border-stone-800 bg-stone-900 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <MessageSquare className="w-4 h-4 text-amber-400" />
-            <h2 className="font-serif font-bold text-lg text-stone-100">
+            <h2 id={headingId} className="font-serif font-bold text-lg text-stone-100">
               Researcher Chat Sessions
             </h2>
           </div>
           <button
+            ref={closeButtonRef}
             type="button"
             autoFocus
-            onClick={onClose}
+            onClick={requestClose}
             aria-label="Close chat history drawer"
             className="p-1.5 rounded-lg text-stone-400 hover:text-stone-100 hover:bg-stone-800 transition-colors cursor-pointer"
           >
@@ -102,7 +144,7 @@ export const ChatHistoryDrawer: React.FC<ChatHistoryDrawerProps> = ({
             const isActive = sess.id === activeSessionId;
             const lastMsg =
               sess.messages.length > 0
-                ? sess.messages[sess.messages.length - 1].content
+                ? (sess.messages[sess.messages.length - 1]?.content ?? '')
                 : 'No messages yet. Click to start asking follow-ups.';
             const snippet = lastMsg.slice(0, 110) + (lastMsg.length > 110 ? '...' : '');
 

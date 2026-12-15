@@ -110,83 +110,81 @@ class RagVerdict(BaseModel):
     optimization_stats: Optional[PipelineOptimizationStats] = None
 
 
-class SourceLink(BaseModel):
-    title: str = Field(description="Title of the source document, book, or archive")
-    url: str = Field(description="Direct URL link to the source")
-    source_name: str = Field(description="Platform, repository, or author name")
-    interpretation_note: str = Field(
-        description="How the answer is sourced, based, or interpreted from this reference"
-    )
-
-
-class GeneralSearchSummary(BaseModel):
-    summary: str = Field(
-        description="Gemini-style comprehensive summary explaining what the subject is, how it works/manifested, and where it is historically or geographically situated"
-    )
-    sources: List[SourceLink] = Field(
-        description="Relevant web, archive, or scholarly source links supporting the summary"
-    )
-
-
 class VerifiedChatCitation(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    id: Optional[str] = None
-    title: str = ""
-    authorOrSource: Optional[str] = None
-    work: Optional[str] = None
-    yearOrEra: Optional[str] = None
-    pillar: Optional[str] = None
-    tierLabel: Optional[str] = None
-    stance: Optional[str] = None
-    excerpt: Optional[str] = None
-    url: Optional[str] = None
-    sourcePlatform: Optional[str] = None
+    id: Optional[str] = Field(default=None, max_length=120)
+    title: str = Field(default="", max_length=500)
+    authorOrSource: Optional[str] = Field(default=None, max_length=500)
+    work: Optional[str] = Field(default=None, max_length=500)
+    yearOrEra: Optional[str] = Field(default=None, max_length=500)
+    pillar: Optional[str] = Field(default=None, max_length=120)
+    tierLabel: Optional[str] = Field(default=None, max_length=120)
+    stance: Optional[str] = Field(default=None, max_length=120)
+    excerpt: Optional[str] = Field(default=None, max_length=2000)
+    url: Optional[str] = Field(default=None, max_length=2000)
+    sourcePlatform: Optional[str] = Field(default=None, max_length=500)
 
 
 class FollowUpChatTurn(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    role: str = Field(description="'user' or 'assistant'")
-    content: str = Field(default="", description="Message content")
-    text: Optional[str] = Field(default=None, description="Optional alias for content")
+    role: str = Field(max_length=20, description="'user' or 'assistant'")
+    content: str = Field(default="", max_length=8000, description="Message content")
+    text: Optional[str] = Field(
+        default=None, max_length=8000, description="Optional alias for content"
+    )
 
 
 class FollowUpChatRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    reportId: Optional[str] = Field(default=None, max_length=200)
+    report_id: Optional[str] = Field(default=None, max_length=200)
     topic_or_claim: Optional[str] = Field(
         default="General Historical Inquiry",
+        max_length=1000,
         description="The active investigation query or topic",
     )
     topicOrClaim: Optional[str] = Field(
-        default=None, description="CamelCase alias for topic_or_claim"
+        default=None, max_length=1000, description="CamelCase alias for topic_or_claim"
     )
     category: Optional[str] = Field(
-        default="Occult History", description="Disciplinary domain category"
+        default="Occult History",
+        max_length=100,
+        description="Disciplinary domain category",
     )
     question: Optional[str] = Field(
-        default="", description="The user's specific follow-up question"
+        default="",
+        max_length=4000,
+        description="The user's specific follow-up question",
     )
     history: List[FollowUpChatTurn] = Field(
         default_factory=list,
+        max_length=50,
         description="Previous chat messages for personalized continuity",
     )
     messages: Optional[List[FollowUpChatTurn]] = Field(
-        default=None, description="Optional alias for history"
+        default=None, max_length=50, description="Optional alias for history"
     )
     context_summary: Optional[str] = Field(
-        None, description="Optional summary or verdict context from the active investigation"
+        default=None,
+        max_length=8000,
+        description="Optional summary or verdict context from the active investigation",
     )
     contextSummary: Optional[str] = Field(
-        None, description="CamelCase alias for context_summary"
+        default=None,
+        max_length=8000,
+        description="CamelCase alias for context_summary",
     )
     verifiedCitations: List[VerifiedChatCitation] = Field(
         default_factory=list,
+        max_length=32,
         description="Verified citations from the active dossier or search briefing",
     )
     verified_citations: Optional[List[VerifiedChatCitation]] = Field(
         default=None,
+        max_length=32,
         description="Snake-case alias for verifiedCitations",
     )
 
@@ -225,8 +223,8 @@ class FollowUpChatResponse(BaseModel):
 class BriefingRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    query: str = ""
-    category: str = "General Inquiry"
+    query: str = Field(default="", max_length=1000)
+    category: str = Field(default="General Inquiry", max_length=100)
 
 
 class BriefingGoogleResult(BaseModel):
@@ -245,16 +243,6 @@ class BriefingRecommendedSource(BaseModel):
     work: str
     description: str
     url: Optional[str] = None
-
-
-class FastSearchLLMOutput(BaseModel):
-    query: str
-    category: str
-    summary: str
-    keyTakeaways: List[str]
-    googleResults: List[BriefingGoogleResult]
-    recommendedSources: List[BriefingRecommendedSource]
-    relatedTopics: List[str]
 
 
 class GroundedBriefingLLMOutput(BaseModel):
@@ -285,9 +273,9 @@ class NLIStanceBatchResponse(BaseModel):
 class EvaluateRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    claim: Optional[str] = None
-    query: Optional[str] = None
-    category: str = "Occult History"
+    claim: Optional[str] = Field(default=None, max_length=2000)
+    query: Optional[str] = Field(default=None, max_length=2000)
+    category: str = Field(default="Occult History", max_length=100)
     run_rag: bool = True
 
 
@@ -303,19 +291,38 @@ class DomainExpansionModel(BaseModel):
 
 
 class VerdictModel(BaseModel):
-    epistemologicalStance: str
-    confidenceScore: int
-    confidenceLabel: str
+    epistemologicalStance: Literal[
+        "Unverifiable Metaphysical Claim",
+        "Scientifically Proven",
+        "Historically Debunked",
+        "Allegorical / Symbolic",
+        "Scripturally Supported",
+        "Syncretic Origin",
+        "Archaeological Ambiguity",
+    ]
+    confidenceScore: int = Field(ge=0, le=100)
+    confidenceLabel: Literal[
+        "Very High",
+        "High",
+        "Moderate",
+        "Inconclusive",
+        "Metaphysical Boundary",
+    ]
     executiveSummary: str
-    falsifiabilityStatus: str
+    falsifiabilityStatus: Literal[
+        "Empirically Falsifiable",
+        "Historically Testable",
+        "Unverifiable Metaphysical",
+        "Partially Testable Archeological",
+    ]
     strictHierarchyAudit: str
     syncretismRootSummary: str
 
 
 class SourceCitationModel(BaseModel):
     id: str
-    pillar: str
-    tier: int
+    pillar: Literal["academic", "historical", "scriptural", "esoteric"]
+    tier: int = Field(ge=1, le=4)
     tierLabel: str
     title: str
     authorOrSource: str
@@ -331,7 +338,10 @@ class SourceCitationModel(BaseModel):
     denseVectorScore: Optional[float] = None
     crossEncoderScore: Optional[float] = None
     translationNotes: Optional[str] = None
-    stance: str
+    stance: Literal["Supports", "Refutes", "Provides Context", "Debunked"]
+    verificationStatus: Optional[
+        Literal["Verified Retrieved", "Unverified (Model Memory)", "Curated Archive"]
+    ] = None
     urlOrArchiveRef: Optional[str] = None
     onlineSourceUrl: Optional[str] = None
     sourcePlatform: Optional[str] = None
@@ -341,7 +351,7 @@ class SourceCitationModel(BaseModel):
 
 class PillarEvaluationModel(BaseModel):
     stanceSummary: str
-    confidenceScore: int
+    confidenceScore: int = Field(ge=0, le=100)
     evidenceStatus: str
     keyFindings: List[str]
     sources: List[SourceCitationModel]
@@ -361,19 +371,19 @@ class PhysicalManuscriptLocationModel(BaseModel):
     institutionName: str
     city: str
     country: str
-    latitude: float
-    longitude: float
+    latitude: float = Field(ge=-90.0, le=90.0)
+    longitude: float = Field(ge=-180.0, le=180.0)
     accessStatus: str
     digitalScanUrl: Optional[str] = None
     googleMapsUrl: str
     historicalSignificance: str
-    associatedPillar: str
+    associatedPillar: Literal["academic", "historical", "scriptural", "esoteric"]
 
 
 class RecommendedBookModel(BaseModel):
     title: str
     author: str
-    era: str
+    era: Literal["Early Classical Scholar", "Modern Academic Scholar"]
     centuryOrYear: str
     keyWork: str
     relevanceExplanation: str
@@ -399,7 +409,13 @@ class EtymologyItemModel(BaseModel):
 
 
 class ProphecyReportLLMOutput(BaseModel):
-    entityType: str
+    entityType: Literal[
+        "Mystical Figure",
+        "Occult Process / Ritual",
+        "Mystical Concept",
+        "Manuscript / Artifact",
+        "Entity / Spirit",
+    ]
     quickKnowledgeSummary: str
     domainExpansion: Optional[DomainExpansionModel] = None
     verdict: VerdictModel
@@ -418,10 +434,10 @@ class ProphecyReportLLMOutput(BaseModel):
 class LinguisticRootsRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    query: str = Field(min_length=2)
-    lexeme: Optional[str] = None
-    stratum: Optional[str] = None
-    category: Optional[str] = "Occult History"
+    query: str = Field(min_length=2, max_length=1000)
+    lexeme: Optional[str] = Field(default=None, max_length=200)
+    stratum: Optional[str] = Field(default=None, max_length=50)
+    category: Optional[str] = Field(default="Occult History", max_length=100)
 
 
 class LinguisticRootItem(BaseModel):
@@ -439,8 +455,16 @@ class LinguisticRootsLLMOutput(BaseModel):
     roots: List[LinguisticRootItem]
 
 
+class LinguisticEvidenceSource(BaseModel):
+    title: str
+    url: Optional[str] = None
+    source: str
+    snippet: str = ""
+
+
 class LinguisticRootsResponse(BaseModel):
     query: str
     lexeme: Optional[str] = None
     source: str
     roots: List[LinguisticRootItem]
+    evidenceSources: List[LinguisticEvidenceSource] = Field(default_factory=list)

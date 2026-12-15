@@ -193,7 +193,7 @@ ${report.recommendedBooks
   return md;
 }
 
-export function downloadFile(content: string, filename: string, type: string = 'text/markdown') {
+export function downloadFile(content: string, filename: string, type: string = 'text/markdown'): void {
   const blob = new Blob([content], { type });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

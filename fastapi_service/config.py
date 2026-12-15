@@ -27,6 +27,15 @@ class Settings(BaseSettings):
     gemini_fast_model: str = DEFAULT_FAST_MODEL
     gemini_reasoning_model: str = DEFAULT_REASONING_MODEL
     cors_allow_origins: str = ",".join(DEFAULT_CORS_ORIGINS)
+    api_auth_token: str = ""
+    require_auth: bool = False
+    trusted_proxy_ips: str = "127.0.0.1,::1"
+    contact_email: str = ""
+    openalex_email: str = ""
+    openalex_api_key: str = ""
+    semantic_scholar_api_key: str = ""
+    google_books_api_key: str = ""
+    crossref_mailto: str = ""
 
     model_config = SettingsConfigDict(
         env_file=str(ENV_FILE),
@@ -38,6 +47,64 @@ class Settings(BaseSettings):
 settings = Settings()
 
 _CLIENT_CACHE: dict[str, genai.Client] = {}
+
+
+def get_api_auth_token() -> str:
+    """Return the configured API authentication token from env or settings."""
+    env_val = os.getenv("API_AUTH_TOKEN")
+    if env_val is not None:
+        return env_val.strip()
+    return (settings.api_auth_token or "").strip()
+
+
+def is_auth_required() -> bool:
+    """Return True if fail-closed server authentication is required."""
+    raw = os.getenv("REQUIRE_AUTH")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return bool(settings.require_auth)
+
+
+def get_trusted_proxy_ips() -> set[str]:
+    """Return the set of trusted reverse-proxy IPs from TRUSTED_PROXY_IPS."""
+    raw = os.getenv("TRUSTED_PROXY_IPS")
+    if raw is None:
+        raw = settings.trusted_proxy_ips
+    elif not raw.strip():
+        return set()
+    return {ip.strip() for ip in (raw or "").split(",") if ip.strip()}
+
+
+def get_contact_email() -> str:
+    """Return optional contact email for scholarly API polite User-Agent headers."""
+    return (os.getenv("CONTACT_EMAIL") or settings.contact_email or "").strip()
+
+
+def get_openalex_email() -> str:
+    """Return optional email for OpenAlex polite pool."""
+    return (os.getenv("OPENALEX_EMAIL") or settings.openalex_email or "").strip()
+
+
+def get_openalex_api_key() -> str:
+    """Return optional OpenAlex API key."""
+    return (os.getenv("OPENALEX_API_KEY") or settings.openalex_api_key or "").strip()
+
+
+def get_semantic_scholar_api_key() -> str:
+    """Return optional Semantic Scholar API key."""
+    return (
+        os.getenv("SEMANTIC_SCHOLAR_API_KEY") or settings.semantic_scholar_api_key or ""
+    ).strip()
+
+
+def get_google_books_api_key() -> str:
+    """Return optional Google Books API key."""
+    return (os.getenv("GOOGLE_BOOKS_API_KEY") or settings.google_books_api_key or "").strip()
+
+
+def get_crossref_mailto() -> str:
+    """Return optional Crossref polite-pool contact email."""
+    return (os.getenv("CROSSREF_MAILTO") or settings.crossref_mailto or "").strip()
 
 
 def get_fast_model() -> str:

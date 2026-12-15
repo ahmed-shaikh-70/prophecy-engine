@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Search, ExternalLink, Loader2 } from 'lucide-react';
+import { apiFetch, extractApiError } from '../utils/apiClient';
+import { sanitizeHttpUrl } from '../utils/sanitizeUrl';
 
 interface LiveResult {
   title: string;
@@ -52,13 +54,13 @@ export const LiveWebSearch: React.FC = () => {
       const controller = new AbortController();
       locAbortRef.current = controller;
       try {
-        const res = await fetch(`/api/v1/locations?q=${encodeURIComponent(trimmed)}`, {
+        const res = await apiFetch(`/api/v1/locations?q=${encodeURIComponent(trimmed)}`, {
           signal: controller.signal,
         });
         if (res.ok) {
-          const data = await res.json();
+          const data = (await res.json()) as { name: string }[];
           if (!controller.signal.aborted) {
-            setLocOptions(data.map((l: { name: string }) => l.name));
+            setLocOptions(data.map((l) => l.name));
           }
         }
       } catch {
@@ -77,17 +79,17 @@ export const LiveWebSearch: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/v1/search/web?q=${encodeURIComponent(q)}&engine=${engine}&location=${encodeURIComponent(location)}`
       );
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || `Search failed (${res.status})`);
+        const message = await extractApiError(res, `Search failed (${res.status})`);
+        throw new Error(message);
       }
-      const data = await res.json();
+      const data = (await res.json()) as { results: LiveResult[]; queries?: string[] };
       setResults(data.results);
       setUsedQueries(data.queries || []);
-    } catch (e) {
+    } catch (e: unknown) {
       setResults(null);
       setError(e instanceof Error ? e.message : 'Search failed');
     } finally {
@@ -104,11 +106,13 @@ export const LiveWebSearch: React.FC = () => {
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && runSearch()}
           placeholder="Live web search via SerpApi (press Enter)..."
+          aria-label="Live web search query"
           className="flex-1 bg-transparent text-stone-100 placeholder-stone-500 focus:outline-none"
         />
         <select
           value={engine}
           onChange={(e) => setEngine(e.target.value as 'google' | 'google_scholar')}
+          aria-label="Search engine"
           className="bg-stone-950 text-stone-300 text-xs border border-stone-700 rounded px-2 py-1"
         >
           <option value="google">Google</option>
@@ -122,6 +126,7 @@ export const LiveWebSearch: React.FC = () => {
           value={location}
           onChange={(e) => onLocationChange(e.target.value)}
           placeholder="Location / region (optional, Google only)"
+          aria-label="Search location or region"
           className="w-full bg-stone-950 text-stone-300 text-xs border border-stone-700 rounded px-2 py-1 focus:outline-none"
         />
         <datalist id="live-locations">
@@ -136,7 +141,11 @@ export const LiveWebSearch: React.FC = () => {
           <Loader2 className="w-4 h-4 animate-spin" /> Searching the web...
         </div>
       )}
-      {error && <div className="text-xs text-rose-400">{error}</div>}
+      {error && (
+        <div role="alert" className="text-xs text-rose-400">
+          {error}
+        </div>
+      )}
 
       {usedQueries.length > 0 && !loading && (
         <div className="text-[11px] text-stone-500 font-mono">
@@ -146,23 +155,45 @@ export const LiveWebSearch: React.FC = () => {
       {results && results.length === 0 && (
         <div className="text-xs text-stone-400">No results found.</div>
       )}
-      {results?.map((r, i) => (
-        <a
-          key={i}
-          href={r.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="block p-3 rounded-lg bg-stone-950/80 border border-stone-800 hover:border-sky-500/50 space-y-1"
-        >
-          <div className="flex items-center justify-between text-[11px] font-mono text-sky-400">
-            <span className="truncate">{r.source || r.url}</span>
-            <ExternalLink className="w-3.5 h-3.5" />
+      {results?.map((r, i) => {
+        const safeUrl = sanitizeHttpUrl(r.url);
+        const cardInner = (
+          <>
+            <div className="flex items-center justify-between text-[11px] font-mono text-sky-400">
+              <span className="truncate">{r.source || (safeUrl ?? 'External source')}</span>
+              {safeUrl ? (
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-stone-900 border border-stone-800 text-stone-500">
+                  Unsafe link stripped
+                </span>
+              )}
+            </div>
+            <h4 className="font-bold text-sm text-stone-100">{r.title}</h4>
+            <p className="text-xs text-stone-400">{r.snippet}</p>
+            {safeUrl && <p className="text-[11px] text-stone-500 truncate">{safeUrl}</p>}
+          </>
+        );
+
+        return safeUrl ? (
+          <a
+            key={i}
+            href={safeUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="block p-3 rounded-lg bg-stone-950/80 border border-stone-800 hover:border-sky-500/50 space-y-1"
+          >
+            {cardInner}
+          </a>
+        ) : (
+          <div
+            key={i}
+            className="block p-3 rounded-lg bg-stone-950/80 border border-stone-800 space-y-1"
+          >
+            {cardInner}
           </div>
-          <h4 className="font-bold text-sm text-stone-100">{r.title}</h4>
-          <p className="text-xs text-stone-400">{r.snippet}</p>
-          <p className="text-[11px] text-stone-500 truncate">{r.url}</p>
-        </a>
-      ))}
+        );
+      })}
     </section>
   );
 };

@@ -1,5 +1,5 @@
 import React from 'react';
-import { HelpCircle, AlertOctagon, ShieldAlert, Sparkles, BookOpenCheck } from 'lucide-react';
+import { HelpCircle, AlertOctagon } from 'lucide-react';
 
 interface RigorAndCounterargumentsProps {
   criticalCounterarguments: string[];

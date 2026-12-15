@@ -1,5 +1,5 @@
 import React from 'react';
-import { ShieldCheck, AlertCircle, Compass, Scale, GitMerge, FileCheck, Sparkles, BookOpen } from 'lucide-react';
+import { ShieldCheck, Scale, GitMerge, FileCheck, Sparkles, BookOpen } from 'lucide-react';
 import { EpistemologicalStance, OccultEntityType } from '../types/prophecy';
 
 interface VerdictGaugeProps {

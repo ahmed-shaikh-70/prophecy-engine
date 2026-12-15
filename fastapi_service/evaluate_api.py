@@ -1,17 +1,24 @@
+import json
+import logging
+import queue
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote_plus, urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from google.genai import types
 
+from .citation_registry import register_report_citations
 from .config import get_genai_client, get_model_chain, with_retry
 from .http_retry import get_cached_domain_result, set_cached_domain_result
 from .rag import run_evaluation_pipeline
 from .rate_limit import limiter
-from .router import route_intent
+from .router import build_default_expansion, build_default_sub_queries, route_intent
 from .schemas import (
     BriefingRequest,
     EvaluateRequest,
@@ -28,6 +35,8 @@ from .search_adapters import (
 )
 from .search_api import live_search
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
 
 
@@ -43,8 +52,27 @@ def _norm_url(url: str) -> str:
     return (url or "").strip().rstrip("/").lower()
 
 
+def _sanitize_http_url(url: Optional[str]) -> Optional[str]:
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+        return raw
+    return None
+
+
+def _briefing_report_id(query: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", query.lower()).strip("-")
+    return f"search-{slug}"
+
+
+def _format_sse(event_name: str, payload: Any) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
+
+
 def _fetch_briefing_sources(query: str) -> Dict[str, List[Dict[str, Any]]]:
-    """Query live web and scholarly adapters in parallel with TTL caching and zero synthetic URLs."""
+    """Query live web and scholarly adapters in parallel with TTL caching and zero synthetic/unsafe URLs."""
     cached = get_cached_domain_result("briefing", query)
     if cached is not None:
         return cached
@@ -55,13 +83,19 @@ def _fetch_briefing_sources(query: str) -> Dict[str, List[Dict[str, Any]]]:
     def _get_web():
         try:
             return live_search(q=query, engine="google").get("results", [])
-        except Exception:
+        except Exception as exc:
+            logger.debug("Briefing web search failed: %s", exc)
             return []
 
     def _safe_adapter(fn, pillar: str) -> List[RagDocument]:
         try:
             return fn(query, pillar)
-        except Exception:
+        except Exception as exc:
+            logger.debug(
+                "Briefing adapter %s failed: %s",
+                getattr(fn, "__name__", str(fn)),
+                exc,
+            )
             return []
 
     with ThreadPoolExecutor(max_workers=6) as executor:
@@ -74,15 +108,15 @@ def _fetch_briefing_sources(query: str) -> Dict[str, List[Dict[str, Any]]]:
 
         seen_web_urls: set[str] = set()
         for item in fut_web.result()[:6]:
-            url = (item.get("url") or "").strip()
+            safe_url = _sanitize_http_url(item.get("url"))
             title = (item.get("title") or "").strip()
-            if not url or not title or _norm_url(url) in seen_web_urls:
+            if not safe_url or not title or _norm_url(safe_url) in seen_web_urls:
                 continue
-            seen_web_urls.add(_norm_url(url))
+            seen_web_urls.add(_norm_url(safe_url))
             google_results.append(
                 {
                     "title": title,
-                    "url": url,
+                    "url": safe_url,
                     "snippet": (item.get("snippet") or "").strip(),
                     "sourceName": (item.get("source") or "Web Result").strip(),
                 }
@@ -98,8 +132,8 @@ def _fetch_briefing_sources(query: str) -> Dict[str, List[Dict[str, Any]]]:
         ):
             meta = doc.metadata or {}
             title = str(meta.get("title") or "").strip()
-            url = str(meta.get("url") or "").strip()
-            dedupe_key = _norm_url(url) or _norm_key(title)
+            safe_url = _sanitize_http_url(str(meta.get("url") or ""))
+            dedupe_key = _norm_url(safe_url or "") or _norm_key(title)
             if not title or not dedupe_key or dedupe_key in seen_schol:
                 continue
             seen_schol.add(dedupe_key)
@@ -116,7 +150,7 @@ def _fetch_briefing_sources(query: str) -> Dict[str, List[Dict[str, Any]]]:
                         or doc.source
                     ),
                     "description": snippet[:340],
-                    "url": url or None,
+                    "url": safe_url,
                 }
             )
 
@@ -135,7 +169,7 @@ def fast_search_briefing(request: Request, req: BriefingRequest):
     """
     Grounded Knowledge Briefing routed exclusively through live adapters
     (SerpApi, Semantic Scholar, OpenAlex, Google Books, Crossref, Internet Archive).
-    Never invents URLs or search results.
+    Strips unsafe URLs and registers live citation ownership server-side.
     """
     query = (req.query or "").strip()
     category = (req.category or "General Inquiry").strip()
@@ -145,8 +179,17 @@ def fast_search_briefing(request: Request, req: BriefingRequest):
         )
 
     fetched = _fetch_briefing_sources(query)
-    google_results = fetched["googleResults"]
-    recommended_sources = fetched["recommendedSources"]
+
+    google_results: List[Dict[str, Any]] = []
+    for item in fetched.get("googleResults", []):
+        safe_url = _sanitize_http_url(item.get("url"))
+        if safe_url:
+            google_results.append({**item, "url": safe_url})
+
+    recommended_sources: List[Dict[str, Any]] = []
+    for item in fetched.get("recommendedSources", []):
+        safe_url = _sanitize_http_url(item.get("url"))
+        recommended_sources.append({**item, "url": safe_url})
 
     if not google_results and not recommended_sources:
         return {
@@ -167,6 +210,17 @@ def fast_search_briefing(request: Request, req: BriefingRequest):
                 "relatedTopics": [],
             }
         }
+
+    briefing_urls = [
+        u
+        for u in (
+            [r["url"] for r in google_results]
+            + [s["url"] for s in recommended_sources if s.get("url")]
+        )
+        if u
+    ]
+    if briefing_urls:
+        register_report_citations(_briefing_report_id(query), briefing_urls)
 
     evidence_lines: List[str] = []
     for idx, r in enumerate(google_results, 1):
@@ -215,7 +269,7 @@ RETRIEVED LIVE EVIDENCE:
                     related_topics = [t.strip() for t in parsed.relatedTopics if t.strip()]
                     break
             except Exception as exc:
-                print(f"Grounded briefing synthesis ({model_name}) failed: {exc}")
+                logger.warning("Grounded briefing synthesis (%s) failed: %s", model_name, exc)
 
     if not summary:
         top_titles = [
@@ -245,39 +299,97 @@ RETRIEVED LIVE EVIDENCE:
     }
 
 
-@router.post("/api/v1/evaluate")
-@limiter.limit("10/minute")
-def evaluate_claim(request: Request, req: EvaluateRequest):
-    """Unified 4-Pillar Epistemic Evaluation combining Intent Routing, Ephemeral RAG, and Honest Telemetry."""
-    claim_text = (req.claim or req.query or "").strip()
-    category = (req.category or "Occult History").strip()
+def _extract_verified_urls_from_payload(payload: Dict[str, Any]) -> List[str]:
+    """Collect verified retrieved URLs from a cached or synthesized evaluation payload."""
+    urls: List[str] = []
+    report = payload.get("report") or {}
+    pillars = report.get("pillars") or {}
+    for p_key in ("academic", "historical", "scriptural", "esoteric"):
+        for src in (pillars.get(p_key) or {}).get("sources") or []:
+            if src.get("verificationStatus") == "Verified Retrieved":
+                safe_u = _sanitize_http_url(src.get("onlineSourceUrl") or src.get("urlOrArchiveRef"))
+                if safe_u:
+                    urls.append(safe_u)
+    rag_verdict = payload.get("rag_verdict") or {}
+    for chunk in rag_verdict.get("inflated_chunks") or []:
+        safe_u = _sanitize_http_url(chunk.get("url"))
+        if safe_u:
+            urls.append(safe_u)
+    return urls
 
-    if len(claim_text) < 3:
-        raise HTTPException(
-            status_code=400, detail="Please provide a valid query (minimum 3 characters)."
-        )
+
+def _evaluate_claim_core(
+    claim_text: str,
+    category: str,
+    run_rag: bool,
+    on_stage: Optional[Callable[[str, str], None]] = None,
+) -> Dict[str, Any]:
+    """Core 4-pillar epistemic evaluation with TTL caching, RAG grounding, and strict citation verification."""
+
+    def _emit_stage(stage: str, message: str) -> None:
+        if on_stage is not None:
+            on_stage(stage, message)
+
+    cache_key = f"{claim_text}||{category}||{run_rag}"
+    cached = get_cached_domain_result("evaluate", cache_key)
+    if cached is not None:
+        _emit_stage("cache", "Returning cached 4-pillar epistemic dossier...")
+        cached_report_id = (cached.get("report") or {}).get("id")
+        if cached_report_id:
+            cached_urls = _extract_verified_urls_from_payload(cached)
+            if cached_urls:
+                register_report_citations(cached_report_id, cached_urls)
+        return cached
 
     client = get_genai_client()
     if client is None:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured.")
 
+    _emit_stage("routing", "Analyzing claim intent & generating cross-linguistic vectors...")
     router_response = route_intent(claim_text)
+    effective_sub_queries = router_response.sub_queries or build_default_sub_queries(claim_text)
+    effective_expansion = (
+        router_response.domain_vocabulary_mapping or build_default_expansion(claim_text)
+    )
 
     rag_verdict = None
-    if req.run_rag and router_response.sub_queries is not None:
+    if run_rag:
+        _emit_stage(
+            "rag",
+            "Querying primary cuneiform, scriptural corpora & academic databases...",
+        )
         try:
-            rag_verdict = run_evaluation_pipeline(claim_text, router_response.sub_queries)
+            rag_verdict = run_evaluation_pipeline(
+                claim_text,
+                effective_sub_queries,
+                synthesize_verdict=False,
+            )
         except Exception as exc:
-            print(f"Ephemeral RAG stage skipped due to error: {exc}")
+            logger.warning("Ephemeral RAG stage skipped due to error: %s", exc)
 
     rag_context_block = ""
-    if rag_verdict and rag_verdict.context_used:
-        joined = "\n\n---\n\n".join(rag_verdict.context_used[:6])
-        rag_context_block = f"""
-RETRIEVED GROUNDING CONTEXT (USE AS PRIMARY EVIDENCE WHERE APPLICABLE):
+    if rag_verdict:
+        chunk_blocks: List[str] = []
+        if rag_verdict.inflated_chunks:
+            for idx, chunk in enumerate(rag_verdict.inflated_chunks[:8], 1):
+                chunk_url = _sanitize_http_url(chunk.url) or "N/A"
+                chunk_blocks.append(
+                    f"[CHUNK {idx}]\n"
+                    f"Title: {chunk.title}\n"
+                    f"Source: {chunk.source} | Pillar: {chunk.pillar} | URL: {chunk_url}\n"
+                    f"{chunk.inflated_window_text}"
+                )
+        elif rag_verdict.context_used:
+            for idx, ctx in enumerate(rag_verdict.context_used[:6], 1):
+                chunk_blocks.append(f"[CHUNK {idx}]\n{ctx}")
+
+        if chunk_blocks:
+            joined = "\n\n---\n\n".join(chunk_blocks)
+            rag_context_block = f"""
+RETRIEVED GROUNDING CONTEXT (CITE RELEVANT CHUNKS BELOW BY EXACT TITLE & URL; NEVER INVENT OR FABRICATE URLs):
 {joined}
 
-RAG STANCE NOTE:
+RAG TELEMETRY NOTE:
 {rag_verdict.stance_verdict}
 """
 
@@ -295,10 +407,12 @@ MANDATORY RULES & CAPABILITIES:
 
 2. MAP OUT PHYSICAL MANUSCRIPT / ARTIFACT GEO-LOCATIONS:
    - In `physicalManuscriptLocations`, pinpoint 2 to 4 REAL physical libraries, museums, or archives holding the primary manuscripts, tablets, papyri, or artifacts (with accurate shelfmark, city, country, latitude, longitude, accessStatus, googleMapsUrl, digitalScanUrl, historicalSignificance, and associatedPillar in academic | historical | scriptural | esoteric).
+   - Leave `digitalScanUrl` null unless it comes verbatim from a `[CHUNK i]` URL above.
 
 3. 4-PILLAR VERIFICATION:
    - Populate `pillars` (`academic`, `historical`, `scriptural`, `esoteric`), each with `stanceSummary`, `confidenceScore` (0-100), `evidenceStatus`, `keyFindings`, and `sources`.
    - For each source include: `id`, `pillar`, `tier` (1=Primary/Peer-reviewed, 2=Classical Scholarly, 3=Secondary/Historiography, 4=Folkloric/Occult), `tierLabel`, `title`, `authorOrSource`, `yearOrEra`, `work`, `manuscriptOrCatalogId`, `primaryExcerpt`, `surroundingContext`, `extendedContextWindow`, `stance` (Supports | Refutes | Provides Context | Debunked), `onlineSourceUrl`, `sourcePlatform`, `methodologyOrProvenance`, and `physicalLocationId`.
+   - When citing a retrieved `[CHUNK i]` passage above, use its exact `title` and `URL` in `onlineSourceUrl`. NEVER invent, guess, or fabricate URLs — if a source is not from a retrieved chunk above, set `onlineSourceUrl` and `urlOrArchiveRef` to null.
    - Do NOT invent `bm25Score`, `denseVectorScore`, `crossEncoderScore`, `precedingTwoParagraphs`, or `followingTwoParagraphs` — leave them unset (null); real retrieval telemetry is attached by the backend pipeline.
 
 4. DOMAIN-SPECIFIC QUERY EXPANSION:
@@ -310,13 +424,17 @@ MANDATORY RULES & CAPABILITIES:
    - `verdict.falsifiabilityStatus`: one of "Empirically Falsifiable", "Historically Testable", "Unverifiable Metaphysical", "Partially Testable Archeological".
 
 6. RECOMMENDED BOOKS, TIMELINE, ETYMOLOGY & COUNTERARGUMENTS:
-   - `recommendedBooks`: 3 to 5 books across `era` ("Early Classical Scholar" | "Modern Academic Scholar").
+   - `recommendedBooks`: 3 to 5 books across `era` ("Early Classical Scholar" | "Modern Academic Scholar"). Set `archiveOrSearchUrl` to null unless copied verbatim from a retrieved `[CHUNK i]` URL above.
    - `timeline`: chronological nodes with `yearOrEra`, `eraOrder` (integer), `title`, `civilizationOrTradition`, `description`, `keyArtifactOrManuscript`, `evolutionVector`.
    - `etymologyAndLinguisticRoots`: rootTerm, language, literalMeaning, historicalDrift.
    - `criticalCounterarguments` and `openScholarlyQuestions`.
    - Only cite real, historically documented manuscripts, shelfmarks, and repositories.
 """
 
+    _emit_stage(
+        "synthesis",
+        "Synthesizing 4-pillar cross-evaluation, historical timeline & strict hierarchy audit...",
+    )
     parsed_report: Optional[Dict[str, Any]] = None
     last_err: Optional[Exception] = None
     for model_name in get_model_chain(prefer_reasoning=True):
@@ -339,7 +457,7 @@ MANDATORY RULES & CAPABILITIES:
                 break
         except Exception as exc:
             last_err = exc
-            print(f"4-pillar synthesis ({model_name}) failed: {exc}")
+            logger.warning("4-pillar synthesis (%s) failed: %s", model_name, exc)
 
     if parsed_report is None:
         raise HTTPException(
@@ -347,32 +465,38 @@ MANDATORY RULES & CAPABILITIES:
             detail=f"Evaluation synthesis failed: {last_err or 'Empty model response.'}",
         )
 
-    # Backfill domainExpansion from router_response if LLM omitted it
-    if (
-        not parsed_report.get("domainExpansion")
-        and router_response.sub_queries is not None
-        and router_response.domain_vocabulary_mapping is not None
-    ):
-        sq = router_response.sub_queries
-        dvm = router_response.domain_vocabulary_mapping
+    _emit_stage(
+        "grounding",
+        "Auditing citation provenance, manuscript URLs & retrieval telemetry...",
+    )
+
+    # Backfill domainExpansion from effective router/default vectors if omitted
+    if not parsed_report.get("domainExpansion"):
         parsed_report["domainExpansion"] = {
-            "academicVector": sq.academic_literature,
-            "scripturalVector": sq.scriptural_texts,
-            "manuscriptVector": sq.historical_manuscripts,
-            "esotericVector": sq.esoteric_origins,
-            "academicTerms": dvm.academic_terminology,
-            "scripturalRootsAndStrongNumbers": dvm.scriptural_roots_and_concordance,
-            "manuscriptArtifactsAndShelfmarks": dvm.manuscript_codices_and_artifacts,
-            "esotericMotifIndexCodes": dvm.esoteric_folklore_motifs,
+            "academicVector": effective_sub_queries.academic_literature,
+            "scripturalVector": effective_sub_queries.scriptural_texts,
+            "manuscriptVector": effective_sub_queries.historical_manuscripts,
+            "esotericVector": effective_sub_queries.esoteric_origins,
+            "academicTerms": effective_expansion.academic_terminology,
+            "scripturalRootsAndStrongNumbers": effective_expansion.scriptural_roots_and_concordance,
+            "manuscriptArtifactsAndShelfmarks": effective_expansion.manuscript_codices_and_artifacts,
+            "esotericMotifIndexCodes": effective_expansion.esoteric_folklore_motifs,
         }
 
-    # Build lookup of real retrieved RAG chunks so only genuine scores/windows are attached
+    # Build lookup of real retrieved RAG chunks for strict citation grounding
+    retrieved_url_set: set[str] = set()
     chunk_by_url: Dict[str, Any] = {}
     chunk_by_title: Dict[str, Any] = {}
+    verified_urls: List[str] = []
+
     if rag_verdict and rag_verdict.inflated_chunks:
         for chunk in rag_verdict.inflated_chunks:
-            if chunk.url:
-                chunk_by_url[_norm_url(chunk.url)] = chunk
+            safe_chunk_url = _sanitize_http_url(chunk.url)
+            if safe_chunk_url:
+                norm_u = _norm_url(safe_chunk_url)
+                retrieved_url_set.add(norm_u)
+                chunk_by_url[norm_u] = chunk
+                verified_urls.append(safe_chunk_url)
             nt = _norm_key(chunk.title)
             if nt:
                 chunk_by_title[nt] = chunk
@@ -388,12 +512,15 @@ MANDATORY RULES & CAPABILITIES:
             src["followingTwoParagraphs"] = None
 
             matched_chunk = None
-            src_url = _norm_url(src.get("onlineSourceUrl") or src.get("urlOrArchiveRef") or "")
-            if src_url and src_url in chunk_by_url:
-                matched_chunk = chunk_by_url[src_url]
-            else:
+            for field_name in ("onlineSourceUrl", "urlOrArchiveRef"):
+                cand_url = _sanitize_http_url(src.get(field_name))
+                if cand_url and _norm_url(cand_url) in chunk_by_url:
+                    matched_chunk = chunk_by_url[_norm_url(cand_url)]
+                    break
+
+            if matched_chunk is None:
                 src_title = _norm_key(src.get("title") or "")
-                if src_title in chunk_by_title:
+                if src_title and src_title in chunk_by_title:
                     matched_chunk = chunk_by_title[src_title]
                 elif len(src_title) >= 12:
                     for c_title, chunk in chunk_by_title.items():
@@ -407,6 +534,45 @@ MANDATORY RULES & CAPABILITIES:
                 src["crossEncoderScore"] = matched_chunk.cross_encoder_score
                 src["precedingTwoParagraphs"] = matched_chunk.preceding_2_paragraphs or None
                 src["followingTwoParagraphs"] = matched_chunk.following_2_paragraphs or None
+                src["verificationStatus"] = "Verified Retrieved"
+                matched_url = _sanitize_http_url(matched_chunk.url)
+                src["onlineSourceUrl"] = matched_url
+                if matched_url:
+                    src["urlOrArchiveRef"] = matched_url
+                    verified_urls.append(matched_url)
+                elif _sanitize_http_url(src.get("urlOrArchiveRef")):
+                    src["urlOrArchiveRef"] = None
+            else:
+                src["verificationStatus"] = "Unverified (Model Memory)"
+                src["onlineSourceUrl"] = None
+                src["urlOrArchiveRef"] = None
+
+    for loc in parsed_report.get("physicalManuscriptLocations") or []:
+        inst = (loc.get("institutionName") or "").strip()
+        city = (loc.get("city") or "").strip()
+        country = (loc.get("country") or "").strip()
+        maps_query = f"{inst} {city} {country}".strip()
+        loc["googleMapsUrl"] = (
+            f"https://www.google.com/maps/search/?api=1&query={quote_plus(maps_query)}"
+        )
+        scan_url = _sanitize_http_url(loc.get("digitalScanUrl"))
+        if scan_url and _norm_url(scan_url) in retrieved_url_set:
+            loc["digitalScanUrl"] = scan_url
+            verified_urls.append(scan_url)
+        else:
+            loc["digitalScanUrl"] = None
+
+    for book in parsed_report.get("recommendedBooks") or []:
+        arch_url = _sanitize_http_url(book.get("archiveOrSearchUrl"))
+        if arch_url and _norm_url(arch_url) in retrieved_url_set:
+            book["archiveOrSearchUrl"] = arch_url
+            verified_urls.append(arch_url)
+        else:
+            b_title = (book.get("title") or "").strip()
+            b_author = (book.get("author") or "").strip()
+            book["archiveOrSearchUrl"] = (
+                f"https://scholar.google.com/scholar?q={quote_plus(f'{b_title} {b_author}'.strip())}"
+            )
 
     if (
         rag_verdict is not None
@@ -438,8 +604,9 @@ MANDATORY RULES & CAPABILITIES:
             "contextWindowRadiusParagraphs": 0,
         }
 
+    report_id = f"eval-{int(time.time() * 1000)}"
     full_report = {
-        "id": f"eval-{int(time.time() * 1000)}",
+        "id": report_id,
         "query": claim_text,
         "category": category,
         "timestamp": _utc_iso_now(),
@@ -447,8 +614,82 @@ MANDATORY RULES & CAPABILITIES:
         **parsed_report,
     }
 
-    return {
+    if verified_urls:
+        register_report_citations(report_id, verified_urls)
+
+    result_payload = {
         "report": full_report,
         "router_data": router_response.model_dump(),
         "rag_verdict": rag_verdict.model_dump() if rag_verdict else None,
     }
+    set_cached_domain_result("evaluate", cache_key, result_payload)
+    return result_payload
+
+
+@router.post("/api/v1/evaluate")
+@limiter.limit("10/minute")
+def evaluate_claim(request: Request, req: EvaluateRequest):
+    """Unified 4-Pillar Epistemic Evaluation combining Intent Routing, Ephemeral RAG, and Honest Telemetry."""
+    claim_text = (req.claim or req.query or "").strip()
+    category = (req.category or "Occult History").strip()
+
+    if len(claim_text) < 3:
+        raise HTTPException(
+            status_code=400, detail="Please provide a valid query (minimum 3 characters)."
+        )
+
+    return _evaluate_claim_core(claim_text, category, req.run_rag)
+
+
+@router.post("/api/v1/evaluate/stream")
+@limiter.limit("10/minute")
+def evaluate_claim_stream(request: Request, req: EvaluateRequest):
+    """Server-Sent Events (SSE) stream of 4-Pillar Epistemic Evaluation stages and final dossier."""
+    claim_text = (req.claim or req.query or "").strip()
+    category = (req.category or "Occult History").strip()
+
+    if len(claim_text) < 3:
+        raise HTTPException(
+            status_code=400, detail="Please provide a valid query (minimum 3 characters)."
+        )
+
+    event_queue: queue.Queue[Optional[Tuple[str, Any]]] = queue.Queue()
+
+    def _on_stage(stage: str, message: str) -> None:
+        event_queue.put(("stage", {"stage": stage, "message": message}))
+
+    def _worker() -> None:
+        try:
+            payload = _evaluate_claim_core(
+                claim_text,
+                category,
+                req.run_rag,
+                on_stage=_on_stage,
+            )
+            event_queue.put(("result", payload))
+        except HTTPException as exc:
+            event_queue.put(("error", {"detail": exc.detail}))
+        except Exception as exc:
+            logger.exception("SSE evaluation stream failed")
+            event_queue.put(("error", {"detail": str(exc)}))
+        finally:
+            event_queue.put(None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+    def _event_generator():
+        while True:
+            item = event_queue.get()
+            if item is None:
+                break
+            event_name, payload = item
+            yield _format_sse(event_name, payload)
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )

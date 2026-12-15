@@ -1,12 +1,20 @@
-import React, { useState, useEffect, useId, useRef } from 'react';
+import React, { Suspense, useEffect, useId, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Globe,
+  Languages,
+  Layers,
+  MessageSquare,
+  RefreshCw,
+  X,
+} from 'lucide-react';
 import { Navbar } from './components/Navbar';
 import { SearchClaimBar } from './components/SearchClaimBar';
 import { LiveWebSearch } from './components/LiveWebSearch';
-import { FastSearchResultsView } from './components/FastSearchResultsView';
 import { VerdictGauge } from './components/VerdictGauge';
 import { FourPillarsView } from './components/FourPillarsView';
 import { PreferenceWeightSliders } from './components/PreferenceWeightSliders';
-import { ManuscriptMapLocator } from './components/ManuscriptMapLocator';
 import { RecommendedBooksPanel } from './components/RecommendedBooksPanel';
 import { InteractiveTimeline } from './components/InteractiveTimeline';
 import { EtymologyPanel } from './components/EtymologyPanel';
@@ -15,29 +23,41 @@ import { SourceContextModal } from './components/SourceContextModal';
 import { HierarchyGuideModal } from './components/HierarchyGuideModal';
 import { FollowUpChatEngine } from './components/FollowUpChatEngine';
 import { ChatHistoryDrawer } from './components/ChatHistoryDrawer';
-import { LinguisticRootsPanel } from './components/LinguisticRootsPanel';
 import { SearchOptimizationPanel } from './components/SearchOptimizationPanel';
-import { CURATED_DOSSIERS } from './data/curatedDossiers';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import type { LinguisticCacheEntry } from './components/LinguisticRootsPanel';
 import {
-  ProphecyReport,
-  ClaimCategory,
-  SourceCitation,
-  FastSearchResponse,
-  DomainWeights,
   ChatSession,
+  ClaimCategory,
+  DomainWeights,
+  FastSearchResponse,
   FollowUpChatMessage,
+  ProphecyReport,
+  SourceCitation,
   VerifiedChatCitation,
 } from './types/prophecy';
 import { generateMarkdownReport, downloadFile } from './utils/exportDossier';
 import { matchCuratedDossier, normalizeSlug } from './utils/matchCuratedDossier';
-import {
-  AlertCircle,
-  RefreshCw,
-  Globe,
-  Layers,
-  Languages,
-  MessageSquare,
-} from 'lucide-react';
+import { apiFetch, extractApiError } from './utils/apiClient';
+import { sanitizeHttpUrl } from './utils/sanitizeUrl';
+
+const ManuscriptMapLocator = React.lazy(() =>
+  import('./components/ManuscriptMapLocator').then((m) => ({
+    default: m.ManuscriptMapLocator,
+  }))
+);
+
+const LinguisticRootsPanel = React.lazy(() =>
+  import('./components/LinguisticRootsPanel').then((m) => ({
+    default: m.LinguisticRootsPanel,
+  }))
+);
+
+const FastSearchResultsView = React.lazy(() =>
+  import('./components/FastSearchResultsView').then((m) => ({
+    default: m.FastSearchResultsView,
+  }))
+);
 
 const LOCAL_STORAGE_KEY = 'prophecy_engine_history_v1';
 const CHAT_SESSIONS_STORAGE_KEY = 'prophecy_engine_chat_sessions_v1';
@@ -52,7 +72,9 @@ const DEFAULT_WEIGHTS: DomainWeights = {
 function makeInitialSession(
   topic: string,
   category: ClaimCategory,
-  reportId: string
+  reportId: string,
+  contextSummary?: string,
+  verifiedCitations?: VerifiedChatCitation[]
 ): ChatSession {
   const now = new Date().toISOString();
   const shortTitle = topic.slice(0, 42) + (topic.length > 42 ? '...' : '');
@@ -62,59 +84,23 @@ function makeInitialSession(
     title: shortTitle || 'Investigation Thread',
     topic,
     category,
+    contextSummary,
+    verifiedCitations,
     createdAt: now,
     updatedAt: now,
     messages: [],
   };
 }
 
-function isHttpUrl(url?: string | null): boolean {
-  return Boolean(url && /^https?:\/\//i.test(url.trim()));
-}
-
-function extractVerifiedCitations(
-  report: ProphecyReport | null,
-  searchResult: FastSearchResponse | null,
-  activeView: 'verify' | 'search' | 'linguistic'
-): VerifiedChatCitation[] {
-  if (activeView === 'search' && searchResult) {
-    const webCitations: VerifiedChatCitation[] = (searchResult.googleResults || []).map(
-      (r, idx) => ({
-        id: `web-${idx}`,
-        title: r.title,
-        sourcePlatform: r.sourceName,
-        yearOrEra: r.dateOrYear,
-        excerpt: r.snippet,
-        url: isHttpUrl(r.url) ? r.url : undefined,
-        pillar: 'web',
-      })
-    );
-    const recCitations: VerifiedChatCitation[] = (searchResult.recommendedSources || []).map(
-      (s, idx) => ({
-        id: `rec-${idx}`,
-        title: s.title,
-        authorOrSource: s.author,
-        work: s.work,
-        sourcePlatform: s.type,
-        excerpt: s.description,
-        url: isHttpUrl(s.url) ? s.url : undefined,
-        pillar: 'academic',
-      })
-    );
-    return [...webCitations, ...recCitations];
-  }
-
+function extractReportCitations(report: ProphecyReport | null): VerifiedChatCitation[] {
   if (!report?.pillars) return [];
   const pillarKeys = ['academic', 'historical', 'scriptural', 'esoteric'] as const;
   const out: VerifiedChatCitation[] = [];
   for (const pk of pillarKeys) {
     const sources = report.pillars[pk]?.sources || [];
     for (const src of sources) {
-      const safeUrl = isHttpUrl(src.urlOrArchiveRef)
-        ? src.urlOrArchiveRef
-        : isHttpUrl(src.onlineSourceUrl)
-          ? src.onlineSourceUrl
-          : undefined;
+      const safeUrl =
+        sanitizeHttpUrl(src.urlOrArchiveRef) ?? sanitizeHttpUrl(src.onlineSourceUrl);
       out.push({
         id: src.id,
         title: src.title,
@@ -133,79 +119,193 @@ function extractVerifiedCitations(
   return out;
 }
 
+function extractSearchCitations(searchResult: FastSearchResponse): VerifiedChatCitation[] {
+  const webCitations: VerifiedChatCitation[] = (searchResult.googleResults || []).map(
+    (r, idx) => ({
+      id: `web-${idx}`,
+      title: r.title,
+      sourcePlatform: r.sourceName,
+      yearOrEra: r.dateOrYear,
+      excerpt: r.snippet,
+      url: sanitizeHttpUrl(r.url),
+      pillar: 'web',
+    })
+  );
+  const recCitations: VerifiedChatCitation[] = (searchResult.recommendedSources || []).map(
+    (s, idx) => ({
+      id: `rec-${idx}`,
+      title: s.title,
+      authorOrSource: s.author,
+      work: s.work,
+      sourcePlatform: s.type,
+      excerpt: s.description,
+      url: sanitizeHttpUrl(s.url),
+      pillar: 'academic',
+    })
+  );
+  return [...webCitations, ...recCitations];
+}
+
+function extractVerifiedCitations(
+  report: ProphecyReport | null,
+  searchResult: FastSearchResponse | null,
+  activeView: 'verify' | 'search' | 'linguistic'
+): VerifiedChatCitation[] {
+  if (activeView === 'search' && searchResult) {
+    return extractSearchCitations(searchResult);
+  }
+  return extractReportCitations(report);
+}
+
+function readSavedHistory(): ProphecyReport[] {
+  try {
+    const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (saved) {
+      const parsed: unknown = JSON.parse(saved);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed as ProphecyReport[];
+      }
+    }
+  } catch {
+    /* ignore malformed storage */
+  }
+  return [];
+}
+
+function readSavedChatSessions(): ChatSession[] {
+  try {
+    const saved = localStorage.getItem(CHAT_SESSIONS_STORAGE_KEY);
+    if (saved) {
+      const parsed: unknown = JSON.parse(saved);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed as ChatSession[];
+      }
+    }
+  } catch {
+    /* ignore malformed storage */
+  }
+  return [];
+}
+
+const LazyPanelFallback: React.FC<{ label: string }> = ({ label }) => (
+  <div className="rounded-xl border border-stone-800 bg-stone-900/70 p-6 flex items-center justify-center gap-3 text-xs font-mono text-amber-400">
+    <RefreshCw className="w-4 h-4 animate-spin" />
+    <span>{label}</span>
+  </div>
+);
+
 export default function App() {
   const viewTabIdPrefix = useId();
   const viewTabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const curatedDossiersRef = useRef<ProphecyReport[] | null>(null);
+  const linguisticCacheRef = useRef<Map<string, LinguisticCacheEntry>>(new Map());
+  const evaluateAbortRef = useRef<AbortController | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
 
-  const [currentReport, setCurrentReport] = useState<ProphecyReport | null>(CURATED_DOSSIERS[0]);
+  const [historyReports, setHistoryReports] = useState<ProphecyReport[]>(() =>
+    readSavedHistory()
+  );
+  const [currentReport, setCurrentReport] = useState<ProphecyReport | null>(
+    () => readSavedHistory()[0] ?? null
+  );
   const [searchResult, setSearchResult] = useState<FastSearchResponse | null>(null);
   const [activeView, setActiveView] = useState<'verify' | 'search' | 'linguistic'>('verify');
-  const [historyReports, setHistoryReports] = useState<ProphecyReport[]>([]);
   const [isLoadingSearch, setIsLoadingSearch] = useState<boolean>(false);
   const [isLoadingVerify, setIsLoadingVerify] = useState<boolean>(false);
   const [loadingStage, setLoadingStage] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<ClaimCategory>('Scriptural Concept');
-  const [selectedSourceForContext, setSelectedSourceForContext] = useState<SourceCitation | null>(null);
+  const [selectedSourceForContext, setSelectedSourceForContext] =
+    useState<SourceCitation | null>(null);
   const [isHierarchyGuideOpen, setIsHierarchyGuideOpen] = useState<boolean>(false);
 
-  // Domain weighting sliders state (ported from Argon UI)
+  // Domain weighting sliders state
   const [domainWeights, setDomainWeights] = useState<DomainWeights>(DEFAULT_WEIGHTS);
 
   // Multi-session chat drawer state (persisted in localStorage)
   const [chatSessions, setChatSessions] = useState<ChatSession[]>(() => {
-    try {
-      const saved = localStorage.getItem(CHAT_SESSIONS_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
-        }
-      }
-    } catch {
-      /* ignore malformed storage */
+    const saved = readSavedChatSessions();
+    if (saved.length > 0) return saved;
+    const savedHistory = readSavedHistory();
+    if (savedHistory[0]) {
+      return [
+        makeInitialSession(
+          savedHistory[0].query,
+          savedHistory[0].category,
+          savedHistory[0].id,
+          savedHistory[0].verdict.executiveSummary,
+          extractReportCitations(savedHistory[0])
+        ),
+      ];
     }
-    return [
-      makeInitialSession(
-        CURATED_DOSSIERS[0].query,
-        CURATED_DOSSIERS[0].category,
-        CURATED_DOSSIERS[0].id
-      ),
-    ];
+    return [];
   });
-  const [activeSessionId, setActiveSessionId] = useState<string>(() => chatSessions[0]?.id || '');
+  const [activeSessionId, setActiveSessionId] = useState<string>(
+    () => chatSessions[0]?.id || ''
+  );
   const [isChatDrawerOpen, setIsChatDrawerOpen] = useState<boolean>(false);
 
+  // Dynamically load curated dossiers on mount so heavy static data is code-split
   useEffect(() => {
+    let cancelled = false;
+    import('./data/curatedDossiers')
+      .then((mod) => {
+        if (cancelled) return;
+        const dossiers = mod.CURATED_DOSSIERS;
+        curatedDossiersRef.current = dossiers;
+        setHistoryReports((prev) => (prev.length > 0 ? prev : dossiers));
+        const defaultDossier = dossiers[0];
+        if (defaultDossier) {
+          setCurrentReport((prev) => prev ?? defaultDossier);
+          setChatSessions((prev) => {
+            if (prev.length > 0) return prev;
+            const initialSess = makeInitialSession(
+              defaultDossier.query,
+              defaultDossier.category,
+              defaultDossier.id,
+              defaultDossier.verdict.executiveSummary,
+              extractReportCitations(defaultDossier)
+            );
+            setActiveSessionId(initialSess.id);
+            return [initialSess];
+          });
+        }
+      })
+      .catch((err: unknown) => {
+        console.error('Failed to load curated dossiers bundle:', err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Abort any in-flight evaluation or search request on unmount
+  useEffect(() => {
+    return () => {
+      evaluateAbortRef.current?.abort();
+      searchAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (chatSessions.length === 0) return;
     try {
-      localStorage.setItem(CHAT_SESSIONS_STORAGE_KEY, JSON.stringify(chatSessions.slice(0, 30)));
+      localStorage.setItem(
+        CHAT_SESSIONS_STORAGE_KEY,
+        JSON.stringify(chatSessions.slice(0, 30))
+      );
     } catch (e) {
       console.error('Failed to persist chat sessions:', e);
     }
   }, [chatSessions]);
 
-  // Load evaluation history from localStorage on mount
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setHistoryReports(parsed);
-        } else {
-          setHistoryReports(CURATED_DOSSIERS);
-        }
-      } else {
-        setHistoryReports(CURATED_DOSSIERS);
-      }
-    } catch {
-      setHistoryReports(CURATED_DOSSIERS);
-    }
-  }, []);
-
   const saveToHistory = (report: ProphecyReport) => {
     setHistoryReports((prev) => {
-      const filtered = prev.filter((r) => r.query.toLowerCase() !== report.query.toLowerCase());
+      const filtered = prev.filter(
+        (r) => r.query.toLowerCase() !== report.query.toLowerCase()
+      );
       const updated = [report, ...filtered].slice(0, 15);
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(updated));
@@ -228,6 +328,9 @@ export default function App() {
       ? searchResult.query
       : currentReport?.query || searchResult?.query || 'General Historical Inquiry';
 
+  const activeCategory: ClaimCategory =
+    activeView === 'verify' && currentReport ? currentReport.category : selectedCategory;
+
   const activeContextSummary =
     activeView === 'search' && searchResult
       ? searchResult.summary
@@ -243,12 +346,20 @@ export default function App() {
     chatSessions.find((s) => s.id === activeSessionId) ||
     chatSessions.find((s) => s.reportId === activeReportId) ||
     chatSessions[0] ||
-    makeInitialSession(activeTopic, selectedCategory, activeReportId);
+    makeInitialSession(
+      activeTopic,
+      activeCategory,
+      activeReportId,
+      activeContextSummary,
+      activeVerifiedCitations
+    );
 
   const ensureSessionForReport = (
     reportId: string,
     topic: string,
-    category: ClaimCategory
+    category: ClaimCategory,
+    contextSummary?: string,
+    verifiedCitations?: VerifiedChatCitation[]
   ) => {
     const normTopic = topic.trim().toLowerCase();
     const existing = chatSessions.find(
@@ -257,21 +368,53 @@ export default function App() {
         (!s.reportId && s.topic.trim().toLowerCase() === normTopic)
     );
     if (existing) {
-      if (!existing.reportId) {
+      if (
+        !existing.reportId ||
+        (!existing.contextSummary && contextSummary) ||
+        (!existing.verifiedCitations &&
+          verifiedCitations &&
+          verifiedCitations.length > 0)
+      ) {
         setChatSessions((prev) =>
-          prev.map((s) => (s.id === existing.id ? { ...s, reportId } : s))
+          prev.map((s) =>
+            s.id === existing.id
+              ? {
+                  ...s,
+                  reportId: s.reportId || reportId,
+                  contextSummary: s.contextSummary ?? contextSummary,
+                  verifiedCitations:
+                    s.verifiedCitations ??
+                    (verifiedCitations && verifiedCitations.length > 0
+                      ? verifiedCitations
+                      : undefined),
+                }
+              : s
+          )
         );
       }
       setActiveSessionId(existing.id);
       return;
     }
-    const created = makeInitialSession(topic, category, reportId);
+    const created = makeInitialSession(
+      topic,
+      category,
+      reportId,
+      contextSummary,
+      verifiedCitations
+    );
     setChatSessions((prev) => [created, ...prev].slice(0, 30));
     setActiveSessionId(created.id);
   };
 
   useEffect(() => {
-    ensureSessionForReport(activeReportId, activeTopic, selectedCategory);
+    if (!currentReport && !searchResult) return;
+    ensureSessionForReport(
+      activeReportId,
+      activeTopic,
+      activeCategory,
+      activeContextSummary,
+      activeVerifiedCitations
+    );
     // Switch or create chat session strictly when activeReportId changes; never wipe on activeTopic changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeReportId]);
@@ -291,7 +434,13 @@ export default function App() {
   };
 
   const handleNewChatSession = () => {
-    const created = makeInitialSession(activeTopic, selectedCategory, activeReportId);
+    const created = makeInitialSession(
+      activeTopic,
+      activeCategory,
+      activeReportId,
+      activeContextSummary,
+      activeVerifiedCitations
+    );
     setChatSessions((prev) => [created, ...prev].slice(0, 30));
     setActiveSessionId(created.id);
     setIsChatDrawerOpen(false);
@@ -300,7 +449,9 @@ export default function App() {
   const handleClearChatSession = (sessionId: string) => {
     setChatSessions((prev) =>
       prev.map((s) =>
-        s.id === sessionId ? { ...s, messages: [], updatedAt: new Date().toISOString() } : s
+        s.id === sessionId
+          ? { ...s, messages: [], updatedAt: new Date().toISOString() }
+          : s
       )
     );
   };
@@ -309,7 +460,13 @@ export default function App() {
     setChatSessions((prev) => {
       const remaining = prev.filter((s) => s.id !== sessionId);
       if (remaining.length === 0) {
-        const fresh = makeInitialSession(activeTopic, selectedCategory, activeReportId);
+        const fresh = makeInitialSession(
+          activeTopic,
+          activeCategory,
+          activeReportId,
+          activeContextSummary,
+          activeVerifiedCitations
+        );
         setActiveSessionId(fresh.id);
         return [fresh];
       }
@@ -321,99 +478,228 @@ export default function App() {
   };
 
   const handleClearAllChatSessions = () => {
-    const fresh = makeInitialSession(activeTopic, selectedCategory, activeReportId);
+    const fresh = makeInitialSession(
+      activeTopic,
+      activeCategory,
+      activeReportId,
+      activeContextSummary,
+      activeVerifiedCitations
+    );
     setChatSessions([fresh]);
     setActiveSessionId(fresh.id);
   };
 
   // 1. "Search" button action: Fast Gemini Knowledge Briefing & recommended sources
   const handleSearch = async (query: string, category: ClaimCategory) => {
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+
     setError(null);
     setIsLoadingSearch(true);
 
     try {
-      const response = await fetch('/api/v1/search/briefing', {
+      const response = await apiFetch('/api/v1/search/briefing', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({ query, category }),
       });
 
       if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        throw new Error(
-          data.detail || data.error || `Search failed with status ${response.status}`
+        const msg = await extractApiError(
+          response,
+          `Search failed with status ${response.status}`
         );
+        throw new Error(msg);
       }
 
-      const data = await response.json();
+      const data = (await response.json()) as { searchResult?: FastSearchResponse };
       if (!data.searchResult) {
         throw new Error('Received invalid search result from engine.');
       }
 
+      if (controller.signal.aborted) return;
       setSearchResult(data.searchResult);
       setActiveView('search');
-    } catch (err: any) {
+    } catch (err: unknown) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
       console.error('Search request error:', err);
-      setError(err.message || 'Failed to complete knowledge briefing search.');
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Failed to complete knowledge briefing search.';
+      setError(message);
     } finally {
-      setIsLoadingSearch(false);
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setIsLoadingSearch(false);
+      }
     }
   };
 
-  // 2. "Cross-Verify" button action: 4-Pillar Epistemic Evaluation + RAG
+  // 2. "Cross-Verify" button action: 4-Pillar Epistemic Evaluation + Real SSE Streaming
   const handleCrossVerify = async (claim: string, category: ClaimCategory) => {
+    evaluateAbortRef.current?.abort();
+    const controller = new AbortController();
+    evaluateAbortRef.current = controller;
+
     setError(null);
+    setFallbackNotice(null);
     setIsLoadingVerify(true);
-    setLoadingStage('Querying primary cuneiform, scriptural corpora & academic databases...');
-
-    const stageTimer1 = setTimeout(() => {
-      setLoadingStage('Auditing 4-tier source hierarchy & preserving textual context...');
-    }, 1500);
-
-    const stageTimer2 = setTimeout(() => {
-      setLoadingStage('Synthesizing 4-pillar cross-evaluation and historical timeline...');
-    }, 3200);
+    setLoadingStage('Connecting to 4-pillar epistemic verification stream...');
 
     try {
-      const response = await fetch('/api/v1/evaluate', {
+      const response = await apiFetch('/api/v1/evaluate/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({ claim, category }),
       });
 
       if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        throw new Error(
-          data.detail || data.error || `Evaluation failed with status ${response.status}`
+        const msg = await extractApiError(
+          response,
+          `Evaluation failed with status ${response.status}`
         );
+        throw new Error(msg);
       }
 
-      const data = await response.json();
-      if (!data.report) {
-        throw new Error('Received invalid report format from evaluation server.');
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      let resolvedReport: ProphecyReport | null = null;
+
+      if (contentType.includes('text/event-stream') && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        const processFrame = (rawFrame: string) => {
+          const frame = rawFrame.trim();
+          if (!frame) return;
+          let eventType = 'message';
+          const dataLines: string[] = [];
+          for (const line of frame.split('\n')) {
+            if (!line || line.startsWith(':')) continue;
+            if (line.startsWith('event:')) {
+              eventType = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length === 0) return;
+          const payload = JSON.parse(dataLines.join('\n')) as {
+            stage?: string;
+            message?: string;
+            report?: ProphecyReport;
+            detail?: string;
+            error?: string;
+          };
+          if (eventType === 'stage' && payload.message) {
+            setLoadingStage(payload.message);
+          } else if (eventType === 'result' && payload.report) {
+            resolvedReport = payload.report;
+          } else if (eventType === 'error') {
+            throw new Error(
+              payload.detail ||
+                payload.error ||
+                payload.message ||
+                'Evaluation stream failed.'
+            );
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer = (buffer + decoder.decode(value, { stream: true })).replace(
+            /\r\n/g,
+            '\n'
+          );
+          let sepIdx = buffer.indexOf('\n\n');
+          while (sepIdx !== -1) {
+            const frame = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            processFrame(frame);
+            sepIdx = buffer.indexOf('\n\n');
+          }
+        }
+        buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n');
+        if (buffer.trim()) {
+          for (const trailingFrame of buffer.split('\n\n')) {
+            processFrame(trailingFrame);
+          }
+        }
+
+        if (!resolvedReport) {
+          throw new Error('Evaluation stream ended before returning a dossier.');
+        }
+      } else {
+        const data = (await response.json()) as { report?: ProphecyReport };
+        if (!data.report) {
+          throw new Error('Received invalid report format from evaluation server.');
+        }
+        resolvedReport = data.report;
       }
 
-      setCurrentReport(data.report);
-      saveToHistory(data.report);
+      if (controller.signal.aborted) return;
+
+      setCurrentReport(resolvedReport);
+      saveToHistory(resolvedReport);
+      setFallbackNotice(null);
       setActiveView('verify');
-    } catch (err: any) {
+    } catch (err: unknown) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
       console.error('Cross-verification request error:', err);
-      const matched = matchCuratedDossier(claim, CURATED_DOSSIERS, 0.75);
+      const errMessage =
+        err instanceof Error
+          ? err.message
+          : 'Live evaluation service unreachable.';
 
+      let dossiers = curatedDossiersRef.current;
+      if (!dossiers) {
+        try {
+          const mod = await import('./data/curatedDossiers');
+          dossiers = mod.CURATED_DOSSIERS;
+          curatedDossiersRef.current = dossiers;
+        } catch {
+          dossiers = [];
+        }
+      }
+
+      const matched = matchCuratedDossier(claim, dossiers, 0.75);
       if (matched) {
         setCurrentReport(matched);
         saveToHistory(matched);
+        setFallbackNotice(
+          `Live verification unavailable (${errMessage}). Showing cached curated archive dossier for "${matched.query}" instead of fresh retrieval.`
+        );
         setActiveView('verify');
       } else {
         setError(
-          err.message || 'Failed to synthesize 4-pillar cross-evaluation. Please try a different query.'
+          errMessage ||
+            'Failed to synthesize 4-pillar cross-evaluation. Please try a different query.'
         );
       }
     } finally {
-      clearTimeout(stageTimer1);
-      clearTimeout(stageTimer2);
-      setIsLoadingVerify(false);
-      setLoadingStage('');
+      if (evaluateAbortRef.current === controller) {
+        evaluateAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setIsLoadingVerify(false);
+        setLoadingStage('');
+      }
     }
   };
 
@@ -481,6 +767,16 @@ export default function App() {
     viewTabRefs.current[nextIdx]?.focus();
   };
 
+  const boundChatReportId = activeSession.reportId || activeReportId;
+  const boundChatTopic = activeSession.topic;
+  const boundChatCategory = activeSession.category;
+  const boundChatContextSummary =
+    activeSession.contextSummary ??
+    (activeSession.reportId === activeReportId ? activeContextSummary : undefined);
+  const boundChatVerifiedCitations =
+    activeSession.verifiedCitations ??
+    (activeSession.reportId === activeReportId ? activeVerifiedCitations : []);
+
   return (
     <div className="min-h-screen bg-stone-950 text-stone-100 flex flex-col font-sans selection:bg-amber-900/40 selection:text-amber-200">
       {/* Top Academic Navigation */}
@@ -491,6 +787,7 @@ export default function App() {
         historyReports={historyReports}
         onSelectHistoricalReport={(rep) => {
           setCurrentReport(rep);
+          setFallbackNotice(null);
           setActiveView('verify');
         }}
         currentReport={currentReport}
@@ -503,8 +800,8 @@ export default function App() {
       <main className="flex-1 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6 w-full">
         {/* Universal Search & Verification Engine Input Bar */}
         <SearchClaimBar
-          onSearch={handleSearch}
-          onCrossVerify={handleCrossVerify}
+          onSearch={(q, cat) => void handleSearch(q, cat)}
+          onCrossVerify={(c, cat) => void handleCrossVerify(c, cat)}
           isLoadingSearch={isLoadingSearch}
           isLoadingVerify={isLoadingVerify}
           selectedCategory={selectedCategory}
@@ -599,7 +896,10 @@ export default function App() {
 
         {/* Error Display */}
         {error && !isLoadingSearch && !isLoadingVerify && (
-          <div className="p-4 rounded-xl bg-rose-950/40 border border-rose-800/80 text-rose-200 flex items-start gap-3">
+          <div
+            role="alert"
+            className="p-4 rounded-xl bg-rose-950/40 border border-rose-800/80 text-rose-200 flex items-start gap-3"
+          >
             <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
             <div className="space-y-1 text-xs">
               <span className="font-bold text-rose-300 uppercase tracking-wider block font-mono">
@@ -610,6 +910,42 @@ export default function App() {
           </div>
         )}
 
+        {/* Explicit Curated Archive Fallback Banner */}
+        {fallbackNotice && !isLoadingSearch && !isLoadingVerify && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="p-4 rounded-xl bg-amber-950/50 border border-amber-700/70 text-amber-100 flex items-start justify-between gap-3 shadow-lg"
+          >
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-xs">
+                <span className="font-bold text-amber-300 uppercase tracking-wider block font-mono">
+                  Curated Archive Fallback Active
+                </span>
+                <p className="text-amber-100/90 leading-relaxed">{fallbackNotice}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFallbackNotice(null)}
+              aria-label="Dismiss fallback notice"
+              className="p-1 rounded-lg text-amber-300 hover:text-amber-100 hover:bg-amber-900/50 transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Brief Initial Dossier Loading Card */}
+        {activeView === 'verify' &&
+          !currentReport &&
+          !isLoadingSearch &&
+          !isLoadingVerify &&
+          !error && (
+            <LazyPanelFallback label="Loading curated archival dossiers..." />
+          )}
+
         {/* VIEW 1: Fast Google Search & Gemini Knowledge Briefing */}
         {activeView === 'search' && searchResult && !isLoadingSearch && !isLoadingVerify && (
           <div
@@ -617,18 +953,23 @@ export default function App() {
             aria-labelledby={`${viewTabIdPrefix}-search`}
             className="space-y-8 animate-in fade-in duration-200"
           >
-            <FastSearchResultsView
-              searchResult={searchResult}
-              onTriggerCrossVerify={(q) => handleCrossVerify(q, selectedCategory)}
-              isLoadingVerify={isLoadingVerify}
-            />
+            <ErrorBoundary fallbackTitle="Failed to render knowledge briefing">
+              <Suspense fallback={<LazyPanelFallback label="Loading knowledge briefing view..." />}>
+                <FastSearchResultsView
+                  searchResult={searchResult}
+                  onTriggerCrossVerify={(q) => void handleCrossVerify(q, selectedCategory)}
+                  onSelectRelatedTopic={(topic) => void handleSearch(topic, selectedCategory)}
+                  isLoadingVerify={isLoadingVerify}
+                />
+              </Suspense>
+            </ErrorBoundary>
 
             <FollowUpChatEngine
-              reportId={activeReportId}
-              activeTopic={searchResult.query}
-              category={selectedCategory}
-              contextSummary={searchResult.summary}
-              verifiedCitations={activeVerifiedCitations}
+              reportId={boundChatReportId}
+              activeTopic={boundChatTopic}
+              category={boundChatCategory}
+              contextSummary={boundChatContextSummary}
+              verifiedCitations={boundChatVerifiedCitations}
               activeSession={activeSession}
               sessionCount={chatSessions.length}
               onAppendMessage={handleAppendChatMessage}
@@ -675,7 +1016,7 @@ export default function App() {
               telemetry={currentReport.searchOptimizationTelemetry}
             />
 
-            {/* Domain Weighting Sliders & Live Verify-Myth Sync (Ported from Argon UI) */}
+            {/* Domain Weighting Sliders & Live Verify-Myth Sync */}
             <PreferenceWeightSliders
               activeQuery={currentReport.query}
               pillars={currentReport.pillars}
@@ -689,8 +1030,14 @@ export default function App() {
               onSelectSource={(source) => setSelectedSourceForContext(source)}
             />
 
-            {/* Physical Manuscript Geo-Locator World Map */}
-            <ManuscriptMapLocator locations={currentReport.physicalManuscriptLocations || []} />
+            {/* Physical Manuscript Geo-Locator World Map (Code-Split) */}
+            <ErrorBoundary fallbackTitle="Failed to render manuscript geo-locator map">
+              <Suspense fallback={<LazyPanelFallback label="Loading world manuscript atlas..." />}>
+                <ManuscriptMapLocator
+                  locations={currentReport.physicalManuscriptLocations || []}
+                />
+              </Suspense>
+            </ErrorBoundary>
 
             {/* Recommended Scholarly Book References */}
             <RecommendedBooksPanel books={currentReport.recommendedBooks} />
@@ -709,11 +1056,11 @@ export default function App() {
 
             {/* Personalized Follow-Up Chat Engine */}
             <FollowUpChatEngine
-              reportId={activeReportId}
-              activeTopic={currentReport.query}
-              category={currentReport.category}
-              contextSummary={currentReport.verdict.executiveSummary}
-              verifiedCitations={activeVerifiedCitations}
+              reportId={boundChatReportId}
+              activeTopic={boundChatTopic}
+              category={boundChatCategory}
+              contextSummary={boundChatContextSummary}
+              verifiedCitations={boundChatVerifiedCitations}
               activeSession={activeSession}
               sessionCount={chatSessions.length}
               onAppendMessage={handleAppendChatMessage}
@@ -724,25 +1071,30 @@ export default function App() {
           </div>
         )}
 
-        {/* VIEW 3: Linguistic Roots & Semantic Drift Tab (Ported from Argon UI) */}
+        {/* VIEW 3: Linguistic Roots & Semantic Drift Tab */}
         {activeView === 'linguistic' && !isLoadingSearch && !isLoadingVerify && (
           <div
             role="tabpanel"
             aria-labelledby={`${viewTabIdPrefix}-linguistic`}
             className="space-y-8 animate-in fade-in duration-200"
           >
-            <LinguisticRootsPanel
-              activeTopic={activeTopic}
-              category={selectedCategory}
-              fallbackEtymology={currentReport?.etymologyAndLinguisticRoots}
-            />
+            <ErrorBoundary fallbackTitle="Failed to render diachronic philology panel">
+              <Suspense fallback={<LazyPanelFallback label="Loading diachronic philology engine..." />}>
+                <LinguisticRootsPanel
+                  activeTopic={activeTopic}
+                  category={selectedCategory}
+                  fallbackEtymology={currentReport?.etymologyAndLinguisticRoots}
+                  cacheMap={linguisticCacheRef.current}
+                />
+              </Suspense>
+            </ErrorBoundary>
 
             <FollowUpChatEngine
-              reportId={activeReportId}
-              activeTopic={activeTopic}
-              category={selectedCategory}
-              contextSummary={activeContextSummary}
-              verifiedCitations={activeVerifiedCitations}
+              reportId={boundChatReportId}
+              activeTopic={boundChatTopic}
+              category={boundChatCategory}
+              contextSummary={boundChatContextSummary}
+              verifiedCitations={boundChatVerifiedCitations}
               activeSession={activeSession}
               sessionCount={chatSessions.length}
               onAppendMessage={handleAppendChatMessage}

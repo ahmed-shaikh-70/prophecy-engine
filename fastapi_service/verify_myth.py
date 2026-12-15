@@ -1,10 +1,12 @@
+import logging
+import math
 import re
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from google.genai import types
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .config import get_genai_client, get_model_chain, with_retry
 from .http_retry import get_cached_domain_result, set_cached_domain_result
@@ -19,10 +21,11 @@ from .search_adapters import (
 )
 from .search_api import live_search
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
 
 ENGINE_VERSION = "prophecy-engine-v2.0-nli"
-ENDPOINT = "http://localhost:8000/api/v1/verify-myth"
 
 DOMAINS: Dict[str, Dict[str, Any]] = {
     "occult_history": {
@@ -52,9 +55,39 @@ PROVENANCE_FACTOR = {
 class VerifyMythRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    myth_prompt: str = Field(min_length=3)
-    provenance_type: str = "unknown"
+    myth_prompt: str = Field(min_length=3, max_length=2000)
+    provenance_type: Literal[
+        "primary_source",
+        "scholarly",
+        "secondary_source",
+        "generational_unsourced",
+        "unknown",
+    ] = "unknown"
     matching_preferences: Dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("myth_prompt")
+    @classmethod
+    def validate_myth_prompt(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if len(cleaned) < 3:
+            raise ValueError("myth_prompt must contain at least 3 non-whitespace characters.")
+        return cleaned
+
+    @field_validator("matching_preferences")
+    @classmethod
+    def validate_matching_preferences(cls, prefs: Dict[str, float]) -> Dict[str, float]:
+        for domain_key, val in prefs.items():
+            if (
+                not isinstance(val, (int, float))
+                or isinstance(val, bool)
+                or not math.isfinite(val)
+            ):
+                raise ValueError(f"Preference weight for '{domain_key}' must be a finite number.")
+            if val < 0.0 or val > 1.0:
+                raise ValueError(
+                    f"Preference weight for '{domain_key}' must be between 0.0 and 1.0."
+                )
+        return prefs
 
 
 def _norm_ws(text: str) -> str:
@@ -73,45 +106,41 @@ def _verify_verbatim_quote(quote: str, source_blob: str) -> bool:
 
 
 def _gather(domain: str, myth: str) -> List[dict]:
-    """Collect live web + scholarly + open-access evidence for one domain (TTL cached)."""
+    """Collect live web + scholarly + open-access evidence for one domain in parallel (TTL cached)."""
     cached = get_cached_domain_result(domain, myth)
     if cached is not None:
         return cached
 
     cfg = DOMAINS[domain]
     query = f"{myth} {cfg['expansion']}"
-    raw_items: List[dict] = []
 
-    try:
-        for r in live_search(q=query).get("results", [])[:6]:
-            raw_items.append(
+    def _fetch_web() -> List[dict]:
+        try:
+            return [
                 {
                     "title": (r.get("title") or "").strip(),
                     "text": (r.get("snippet") or "").strip(),
                     "url": (r.get("url") or "").strip(),
                     "kind": "web",
                 }
-            )
-    except HTTPException:
-        pass
-    except Exception:
-        pass
+                for r in live_search(q=query).get("results", [])[:6]
+            ]
+        except HTTPException:
+            return []
+        except Exception as exc:
+            logger.debug("live_search failed for domain %s: %s", domain, exc)
+            return []
 
-    for adapter, pillar in (
-        (search_semantic_scholar, "Academic Literature"),
-        (search_openalex, "Academic Literature"),
-        (search_google_books, "Books"),
-        (search_crossref, "Scholarly Articles"),
-        (search_internet_archive, "Historical Archives"),
-    ):
+    def _fetch_adapter(adapter_fn, pillar_name: str) -> List[dict]:
+        items: List[dict] = []
         try:
-            for d in adapter(query, pillar):
+            for d in adapter_fn(query, pillar_name):
                 body = (
                     " ".join(d.paragraphs[:4])[:1600]
                     if d.paragraphs
                     else (d.content or "")[:1600]
                 )
-                raw_items.append(
+                items.append(
                     {
                         "title": str(d.metadata.get("title") or "").strip(),
                         "text": body.strip(),
@@ -119,8 +148,27 @@ def _gather(domain: str, myth: str) -> List[dict]:
                         "kind": d.source,
                     }
                 )
-        except Exception:
-            continue
+        except Exception as exc:
+            logger.debug(
+                "Adapter %s failed for domain %s: %s",
+                getattr(adapter_fn, "__name__", str(adapter_fn)),
+                domain,
+                exc,
+            )
+        return items
+
+    raw_items: List[dict] = []
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        futures = [
+            executor.submit(_fetch_web),
+            executor.submit(_fetch_adapter, search_semantic_scholar, "Academic Literature"),
+            executor.submit(_fetch_adapter, search_openalex, "Academic Literature"),
+            executor.submit(_fetch_adapter, search_google_books, "Books"),
+            executor.submit(_fetch_adapter, search_crossref, "Scholarly Articles"),
+            executor.submit(_fetch_adapter, search_internet_archive, "Historical Archives"),
+        ]
+        for fut in futures:
+            raw_items.extend(fut.result())
 
     seen: set[str] = set()
     deduped: List[dict] = []
@@ -195,7 +243,7 @@ SOURCES TO CLASSIFY:
                 parsed = NLIStanceBatchResponse.model_validate_json(response.text)
                 return parsed.classifications
         except Exception as exc:
-            print(f"NLI stance classification ({model_name}) failed: {exc}")
+            logger.warning("NLI stance classification (%s) failed: %s", model_name, exc)
 
     return None
 
@@ -204,7 +252,6 @@ def _score_domain(
     domain: str,
     myth: str,
     items: List[dict],
-    pref_weight: float,
 ) -> Dict[str, Any]:
     """
     True NLI stance-aware domain scoring (0-100) with verbatim quote enforcement.
@@ -290,17 +337,17 @@ def _score_domain(
 
         quote_ok = _verify_verbatim_quote(cls.evidence_quote, source_blob)
         if not quote_ok:
-            # Reject hallucinated quotes: do not let unverified claims contribute to domain score
+            # Reject hallucinated quotes: mark UNVERIFIED and exclude from domain score
             evaluated_sources.append(
                 {
                     "title": it["title"],
                     "url": it["url"],
                     "origin": it["kind"],
-                    "stance": cls.stance,
-                    "stance_confidence": 0.0,
+                    "stance": "UNVERIFIED",
+                    "stance_confidence": None,
                     "evidence_quote": "",
                     "quote_verified": False,
-                    "relevance": 0.0,
+                    "relevance": None,
                 }
             )
             continue
@@ -359,7 +406,9 @@ def _preference_match(
         return None
     prov_factor = PROVENANCE_FACTOR.get(provenance_type, PROVENANCE_FACTOR["unknown"])
     weights = {d: max(0.0, min(1.0, prefs.get(d, 0.75))) for d in valid}
-    total_w = sum(weights.values()) or 1.0
+    total_w = sum(weights.values())
+    if total_w <= 0.0:
+        return round((sum(valid.values()) / len(valid)) * prov_factor)
     weighted_sum = sum(valid[d] * weights[d] for d in valid)
     return round((weighted_sum / total_w) * prov_factor)
 
@@ -378,10 +427,10 @@ def verify_myth(request: Request, req: VerifyMythRequest) -> dict:
         futures = {d: ex.submit(_gather, d, myth) for d in DOMAINS}
         evidence = {d: f.result() for d, f in futures.items()}
 
-    details = {
-        d: _score_domain(d, myth, evidence[d], req.matching_preferences.get(d, 0.8))
-        for d in DOMAINS
-    }
+    with ThreadPoolExecutor(max_workers=len(DOMAINS)) as ex:
+        score_futures = {d: ex.submit(_score_domain, d, myth, evidence[d]) for d in DOMAINS}
+        details = {d: f.result() for d, f in score_futures.items()}
+
     domain_scores: Dict[str, Optional[int]] = {
         d: details[d]["score"] for d in DOMAINS
     }
@@ -395,7 +444,7 @@ def verify_myth(request: Request, req: VerifyMythRequest) -> dict:
 
     return {
         "engine": ENGINE_VERSION,
-        "endpoint": ENDPOINT,
+        "endpoint": request.url.path,
         "query": {
             "myth_prompt": myth,
             "provenance_type": req.provenance_type,

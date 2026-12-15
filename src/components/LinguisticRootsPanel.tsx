@@ -8,18 +8,31 @@ import {
   RefreshCw,
   AlertTriangle,
   CheckCircle2,
+  BookOpen,
 } from 'lucide-react';
 import {
   ClaimCategory,
+  LinguisticEvidenceSource,
   LinguisticRootItem,
   ProphecyReport,
 } from '../types/prophecy';
+import { apiFetch, extractApiError } from '../utils/apiClient';
+import { sanitizeHttpUrl } from '../utils/sanitizeUrl';
+
+export interface LinguisticCacheEntry {
+  source: string;
+  roots: LinguisticRootItem[];
+  evidenceSources?: LinguisticEvidenceSource[];
+}
 
 interface LinguisticRootsPanelProps {
   activeTopic: string;
   category: ClaimCategory;
   fallbackEtymology?: ProphecyReport['etymologyAndLinguisticRoots'];
+  cacheMap?: Map<string, LinguisticCacheEntry>;
 }
+
+const MODULE_LINGUISTIC_CACHE = new Map<string, LinguisticCacheEntry>();
 
 const STRATA_FILTERS = ['all', 'Ancient', 'Historic', 'Exoteric', 'Archaeological'] as const;
 
@@ -30,16 +43,37 @@ const STRATUM_BADGE: Record<string, string> = {
   Archaeological: 'bg-emerald-950/60 text-emerald-300 border-emerald-700/60',
 };
 
+function sanitizeEvidenceSources(raw: unknown): LinguisticEvidenceSource[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LinguisticEvidenceSource[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const title = String(obj.title || '').trim();
+    const source = String(obj.source || '').trim();
+    if (!title) continue;
+    out.push({
+      title,
+      url: sanitizeHttpUrl(typeof obj.url === 'string' ? obj.url : undefined) ?? null,
+      source: source || 'Scholarly Corpus',
+      snippet: typeof obj.snippet === 'string' ? obj.snippet.trim() : undefined,
+    });
+  }
+  return out;
+}
+
 export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
   activeTopic,
   category,
   fallbackEtymology,
+  cacheMap,
 }) => {
   const tabIdPrefix = useId();
-  const cacheRef = useRef<Map<string, { source: string; roots: LinguisticRootItem[] }>>(new Map());
+  const activeCache = cacheMap ?? MODULE_LINGUISTIC_CACHE;
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const [roots, setRoots] = useState<LinguisticRootItem[]>([]);
+  const [evidenceSources, setEvidenceSources] = useState<LinguisticEvidenceSource[]>([]);
   const [dataSource, setDataSource] = useState<string>('loading');
   const [activeFilter, setActiveFilter] = useState<string>('all');
   const [customLexeme, setCustomLexeme] = useState<string>('');
@@ -65,10 +99,12 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
 
   useEffect(() => {
     const topicKey = `${activeTopic.trim().toLowerCase()}::${category}`;
-    const cached = cacheRef.current.get(topicKey);
+    const cached = activeCache.get(topicKey);
     if (cached) {
       setRoots(cached.roots);
       setDataSource(cached.source);
+      setEvidenceSources(cached.evidenceSources ?? []);
+      setIsLoading(false);
       setError(null);
       return;
     }
@@ -77,13 +113,17 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
     if (seeded.length > 0) {
       setRoots(seeded);
       setDataSource('dossier-seed');
+    } else {
+      setRoots([]);
+      setDataSource('loading');
     }
+    setEvidenceSources([]);
 
     const controller = new AbortController();
     setIsLoading(true);
     setError(null);
 
-    fetch('/api/v1/linguistic-roots', {
+    apiFetch('/api/v1/linguistic-roots', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query: activeTopic, category }),
@@ -91,22 +131,46 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
     })
       .then(async (res) => {
         if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          throw new Error(body.detail || `Failed (${res.status})`);
+          const msg = await extractApiError(res, `Failed (${res.status})`);
+          throw new Error(msg);
         }
         return res.json();
       })
-      .then((data) => {
+      .then((data: {
+        source?: string;
+        roots?: LinguisticRootItem[];
+        evidenceSources?: unknown;
+      }) => {
+        if (controller.signal.aborted) return;
+        const safeEvidence = sanitizeEvidenceSources(data.evidenceSources);
+        setEvidenceSources(safeEvidence);
         if (Array.isArray(data.roots) && data.roots.length > 0) {
-          cacheRef.current.set(topicKey, { source: data.source || 'gemini', roots: data.roots });
+          const srcName = data.source || 'gemini';
+          activeCache.set(topicKey, {
+            source: srcName,
+            roots: data.roots,
+            evidenceSources: safeEvidence,
+          });
           setRoots(data.roots);
-          setDataSource(data.source || 'gemini');
+          setDataSource(srcName);
         }
       })
-      .catch((err: any) => {
-        if (err?.name !== 'AbortError') {
-          setError(err?.message || 'Unable to load linguistic root analysis.');
+      .catch((err: unknown) => {
+        if (
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === 'AbortError') ||
+          (typeof err === 'object' &&
+            err !== null &&
+            'name' in err &&
+            (err as { name?: unknown }).name === 'AbortError')
+        ) {
+          return;
         }
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Unable to load linguistic root analysis.';
+        setError(message);
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -115,7 +179,8 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
       });
 
     return () => controller.abort();
-  }, [activeTopic, category]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTopic, category, activeCache]);
 
   const handleAnalyzeLexeme = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -125,23 +190,33 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
     setError(null);
 
     try {
-      const res = await fetch('/api/v1/linguistic-roots', {
+      const res = await apiFetch('/api/v1/linguistic-roots', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: activeTopic, lexeme: lex, category }),
       });
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || `Failed (${res.status})`);
+        const msg = await extractApiError(res, `Failed (${res.status})`);
+        throw new Error(msg);
       }
-      const data = await res.json();
+      const data = (await res.json()) as {
+        source?: string;
+        roots?: LinguisticRootItem[];
+        evidenceSources?: unknown;
+      };
       if (Array.isArray(data.roots)) {
+        const safeEvidence = sanitizeEvidenceSources(data.evidenceSources);
         setRoots(data.roots);
+        setEvidenceSources(safeEvidence);
         setDataSource(data.source || 'gemini');
         setActiveFilter('all');
       }
-    } catch (err: any) {
-      setError(err?.message || 'Failed to extract custom lexeme root.');
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Failed to extract custom lexeme root.';
+      setError(message);
     } finally {
       setIsAnalyzingLexeme(false);
     }
@@ -155,6 +230,7 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
             endpoint: '/api/v1/linguistic-roots',
             query: activeTopic,
             roots,
+            evidenceSources,
           },
           null,
           2
@@ -168,12 +244,18 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
   };
 
   const handleFilterKeyDown = (e: React.KeyboardEvent, idx: number) => {
-    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowRight') {
+      nextIdx = (idx + 1) % STRATA_FILTERS.length;
+    } else if (e.key === 'ArrowLeft') {
+      nextIdx = (idx - 1 + STRATA_FILTERS.length) % STRATA_FILTERS.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = STRATA_FILTERS.length - 1;
+    }
+    if (nextIdx === null) return;
     e.preventDefault();
-    const nextIdx =
-      e.key === 'ArrowRight'
-        ? (idx + 1) % STRATA_FILTERS.length
-        : (idx - 1 + STRATA_FILTERS.length) % STRATA_FILTERS.length;
     setActiveFilter(STRATA_FILTERS[nextIdx]);
     tabRefs.current[nextIdx]?.focus();
   };
@@ -221,7 +303,7 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
               </span>
               <button
                 type="button"
-                onClick={handleCopyRootJson}
+                onClick={() => void handleCopyRootJson()}
                 className="inline-flex items-center gap-1 text-amber-400 hover:text-amber-300 underline cursor-pointer"
               >
                 {copiedJson ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
@@ -265,13 +347,14 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
             })}
           </div>
 
-          <form onSubmit={handleAnalyzeLexeme} className="flex items-center gap-2">
+          <form onSubmit={(e) => void handleAnalyzeLexeme(e)} className="flex items-center gap-2">
             <div className="relative flex-1 sm:w-64">
               <Search className="w-3.5 h-3.5 text-stone-500 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={customLexeme}
                 onChange={(e) => setCustomLexeme(e.target.value)}
+                aria-label="Inspect specific ancient term or root"
                 placeholder="Inspect specific ancient term or root..."
                 className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-stone-950 border border-stone-700 focus:border-amber-500 focus:outline-none text-xs text-stone-100 placeholder-stone-500"
               />
@@ -288,8 +371,56 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
       </div>
 
       {error && (
-        <div className="p-3.5 rounded-xl bg-rose-950/40 border border-rose-800 text-xs text-rose-200">
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-rose-950/40 border border-rose-800 text-xs text-rose-200"
+        >
           {error}
+        </div>
+      )}
+
+      {/* Grounded Philological Evidence Sources */}
+      {evidenceSources.length > 0 && (
+        <div className="rounded-xl border border-stone-800 bg-stone-900/60 p-4 space-y-3">
+          <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-wider text-emerald-400 font-semibold">
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>Retrieved Philological Corpus Sources ({evidenceSources.length})</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {evidenceSources.map((src, idx) => {
+              const safeUrl = sanitizeHttpUrl(src.url);
+              return (
+                <div
+                  key={`${src.title}-${idx}`}
+                  className="p-3 rounded-lg bg-stone-950/80 border border-stone-800 space-y-1"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    {safeUrl ? (
+                      <a
+                        href={safeUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-xs font-semibold text-amber-300 hover:text-amber-200 inline-flex items-center gap-1 transition-colors"
+                      >
+                        <span>{src.title}</span>
+                        <ExternalLink className="w-3 h-3 shrink-0" />
+                      </a>
+                    ) : (
+                      <span className="text-xs font-semibold text-stone-200">{src.title}</span>
+                    )}
+                    <span className="text-[10px] font-mono text-stone-400 shrink-0">
+                      {src.source}
+                    </span>
+                  </div>
+                  {src.snippet && (
+                    <p className="text-[11px] text-stone-400 line-clamp-2 leading-relaxed">
+                      {src.snippet}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -306,9 +437,11 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
         >
           {visibleRoots.map((lex, idx) => {
             const badgeCls = STRATUM_BADGE[lex.stratum] || STRATUM_BADGE.Ancient;
-            const scholarUrl = `https://scholar.google.com/scholar?q=${encodeURIComponent(
-              lex.scholarQuery || `${lex.term} etymology philology`
-            )}`;
+            const safeScholarUrl = sanitizeHttpUrl(
+              `https://scholar.google.com/scholar?q=${encodeURIComponent(
+                lex.scholarQuery || `${lex.term} etymology philology`
+              )}`
+            );
 
             return (
               <article
@@ -359,15 +492,19 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
 
                 <div className="pt-3 border-t border-stone-800 flex items-center justify-between text-[11px] font-mono text-stone-500">
                   <span>Diachronic Philology Record</span>
-                  <a
-                    href={scholarUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-amber-400 hover:text-amber-300 transition-colors"
-                  >
-                    <span>Lexical Corpus</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
+                  {safeScholarUrl ? (
+                    <a
+                      href={safeScholarUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-amber-400 hover:text-amber-300 transition-colors"
+                    >
+                      <span>Lexical Corpus</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  ) : (
+                    <span className="text-stone-400">Lexical Corpus</span>
+                  )}
                 </div>
               </article>
             );

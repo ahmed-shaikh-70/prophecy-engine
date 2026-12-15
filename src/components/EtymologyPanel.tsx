@@ -1,5 +1,5 @@
 import React from 'react';
-import { Languages, GitCommit, ArrowRight, BookA } from 'lucide-react';
+import { Languages, BookA } from 'lucide-react';
 
 interface EtymologyItem {
   rootTerm: string;

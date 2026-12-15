@@ -1,10 +1,12 @@
+import logging
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import List
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import requests
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from google.genai import types
 from pydantic import BaseModel
 
@@ -16,6 +18,8 @@ from .http_retry import (
     set_cached_domain_result,
 )
 from .rate_limit import limiter
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -61,7 +65,7 @@ def extract_search_queries(text: str, engine: str) -> List[str]:
             if queries:
                 return queries
     except Exception as exc:
-        print(f"Query extraction failed, using truncated text: {exc}")
+        logger.warning("Query extraction failed, using truncated text: %s", exc)
     return fallback
 
 
@@ -82,12 +86,13 @@ def _serpapi_search(q: str, engine: str = "google", location: str = "") -> dict:
 
     # SERPAPI_API_KEY may be a bare key, or a full SerpApi URL (optionally containing &api_key=...)
     if raw.startswith("http"):
-        base, _, qs = raw.partition("?")
-        params = dict(p.split("=", 1) for p in qs.split("&") if "=" in p)
+        parsed = urlsplit(raw)
+        base = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+        params = dict(parse_qsl(parsed.query, keep_blank_values=False))
     else:
         base = "https://serpapi.com/search.json"
         params = {"hl": "en", "gl": "us", "google_domain": "google.com", "api_key": raw}
-    if "api_key" not in params:
+    if not params.get("api_key"):
         raise HTTPException(
             status_code=500,
             detail="No SerpApi key found: add &api_key=YOUR_KEY to SERPAPI_API_KEY.",
@@ -105,8 +110,9 @@ def _serpapi_search(q: str, engine: str = "google", location: str = "") -> dict:
         r.raise_for_status()
         data = r.json()
     except requests.exceptions.RequestException as exc:
-        # Never echo the request URL: it contains the API key
+        # Never echo the request URL or raw exception: it contains the API key
         status = getattr(exc.response, "status_code", None)
+        logger.warning("SerpApi request failed with status %s", status)
         hint = " (rate limit / quota exceeded on your SerpApi plan)" if status == 429 else ""
         raise HTTPException(
             status_code=502,
@@ -135,7 +141,12 @@ def live_search(q: str, engine: str = "google", location: str = "") -> dict:
 
 @router.get("/api/v1/search/web")
 @limiter.limit("20/minute")
-def search_web(request: Request, q: str = "", engine: str = "google", location: str = ""):
+def search_web(
+    request: Request,
+    q: str = Query(default="", max_length=2000),
+    engine: str = "google",
+    location: str = Query(default="", max_length=200),
+):
     """Live web search via SerpApi with LLM query distillation for long inputs."""
     cleaned = q.strip()
     if not cleaned:
@@ -180,7 +191,11 @@ def search_web(request: Request, q: str = "", engine: str = "google", location: 
 
 @router.get("/api/v1/locations")
 @limiter.limit("30/minute")
-def search_locations(request: Request, q: str = "", limit: int = 8):
+def search_locations(
+    request: Request,
+    q: str = Query(default="", max_length=200),
+    limit: int = Query(default=8, ge=1, le=25),
+):
     """Look up SerpApi-supported locations (for the `location` search parameter)."""
     cleaned_q = q.strip()
     if not cleaned_q:
@@ -204,4 +219,9 @@ def search_locations(request: Request, q: str = "", limit: int = 8):
             set_cached_domain_result("serpapi:locations", loc_key, locations)
         return locations
     except requests.exceptions.RequestException as exc:
-        raise HTTPException(status_code=502, detail=f"SerpApi locations lookup failed: {exc}")
+        status = getattr(exc.response, "status_code", None)
+        logger.warning("SerpApi locations lookup failed: %s", exc)
+        raise HTTPException(
+            status_code=502,
+            detail=f"SerpApi locations lookup failed (status {status or 'network error'}).",
+        )

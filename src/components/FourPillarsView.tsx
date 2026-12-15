@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useId, useRef, useState } from 'react';
 import {
   GraduationCap,
   Scroll,
@@ -7,23 +7,27 @@ import {
   Layers,
   ChevronRight,
   ExternalLink,
-  Search,
   CheckCircle2,
   AlertTriangle,
   Info,
 } from 'lucide-react';
 import { FourPillars, SourceCitation } from '../types/prophecy';
+import { sanitizeHttpUrl } from '../utils/sanitizeUrl';
 
 interface FourPillarsViewProps {
   pillars: FourPillars;
   onSelectSource: (source: SourceCitation) => void;
 }
 
+type PillarTabKey = 'all' | 'academic' | 'historical' | 'scriptural' | 'esoteric';
+
 export const FourPillarsView: React.FC<FourPillarsViewProps> = ({
   pillars,
   onSelectSource,
 }) => {
-  const [activeTab, setActiveTab] = useState<'all' | 'academic' | 'historical' | 'scriptural' | 'esoteric'>('academic');
+  const [activeTab, setActiveTab] = useState<PillarTabKey>('academic');
+  const tabIdPrefix = useId();
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const pillarConfig = [
     {
@@ -64,6 +68,27 @@ export const FourPillarsView: React.FC<FourPillarsViewProps> = ({
     },
   ];
 
+  const tabOrder: PillarTabKey[] = ['all', 'academic', 'historical', 'scriptural', 'esoteric'];
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowRight') {
+      nextIdx = (idx + 1) % tabOrder.length;
+    } else if (e.key === 'ArrowLeft') {
+      nextIdx = (idx - 1 + tabOrder.length) % tabOrder.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = tabOrder.length - 1;
+    }
+
+    if (nextIdx !== null) {
+      e.preventDefault();
+      setActiveTab(tabOrder[nextIdx]);
+      tabRefs.current[nextIdx]?.focus();
+    }
+  };
+
   const getStanceColor = (stance: string) => {
     switch (stance) {
       case 'Supports':
@@ -90,6 +115,32 @@ export const FourPillarsView: React.FC<FourPillarsViewProps> = ({
     }
   };
 
+  const getVerificationBadge = (
+    status: NonNullable<SourceCitation['verificationStatus']>
+  ) => {
+    switch (status) {
+      case 'Verified Retrieved':
+        return {
+          cls: 'text-emerald-300 bg-emerald-950/70 border-emerald-700/60',
+          Icon: CheckCircle2,
+        };
+      case 'Curated Archive':
+        return {
+          cls: 'text-sky-300 bg-sky-950/70 border-sky-700/60',
+          Icon: Info,
+        };
+      case 'Unverified (Model Memory)':
+      default:
+        return {
+          cls: 'text-amber-300 bg-amber-950/70 border-amber-700/60',
+          Icon: AlertTriangle,
+        };
+    }
+  };
+
+  const panelId = `${tabIdPrefix}-panel`;
+  const activeTabId = `${tabIdPrefix}-tab-${activeTab}`;
+
   return (
     <div className="space-y-6">
       {/* Top Header & Tab Controls */}
@@ -104,11 +155,25 @@ export const FourPillarsView: React.FC<FourPillarsViewProps> = ({
           </p>
         </div>
 
-        {/* View Mode & Filter Tabs (Functional segmented controls adhering to zero-pill discipline) */}
-        <div className="flex items-center gap-1 p-1 bg-stone-900 border border-stone-800 rounded-lg overflow-x-auto">
+        {/* Accessible Tablist View Switcher */}
+        <div
+          role="tablist"
+          aria-label="4-Pillar Evaluation Views"
+          className="flex items-center gap-1 p-1 bg-stone-900 border border-stone-800 rounded-lg overflow-x-auto"
+        >
           <button
+            ref={(el) => {
+              tabRefs.current[0] = el;
+            }}
+            type="button"
+            role="tab"
+            id={`${tabIdPrefix}-tab-all`}
+            aria-selected={activeTab === 'all'}
+            aria-controls={panelId}
+            tabIndex={activeTab === 'all' ? 0 : -1}
             onClick={() => setActiveTab('all')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+            onKeyDown={(e) => handleTabKeyDown(e, 0)}
+            className={`prophecy-tab px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === 'all'
                 ? 'bg-amber-600/90 text-stone-100 shadow-sm'
                 : 'text-stone-400 hover:text-stone-200 hover:bg-stone-800/60'
@@ -116,14 +181,26 @@ export const FourPillarsView: React.FC<FourPillarsViewProps> = ({
           >
             All 4 Pillars (Side-by-Side)
           </button>
-          {pillarConfig.map((p) => {
+          {pillarConfig.map((p, pIdx) => {
             const Icon = p.icon;
+            const tabIndexPos = pIdx + 1;
+            const isSelected = activeTab === p.key;
             return (
               <button
+                ref={(el) => {
+                  tabRefs.current[tabIndexPos] = el;
+                }}
                 key={p.key}
+                type="button"
+                role="tab"
+                id={`${tabIdPrefix}-tab-${p.key}`}
+                aria-selected={isSelected}
+                aria-controls={panelId}
+                tabIndex={isSelected ? 0 : -1}
                 onClick={() => setActiveTab(p.key)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap ${
-                  activeTab === p.key
+                onKeyDown={(e) => handleTabKeyDown(e, tabIndexPos)}
+                className={`prophecy-tab px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                  isSelected
                     ? 'bg-amber-600/90 text-stone-100 shadow-sm'
                     : 'text-stone-400 hover:text-stone-200 hover:bg-stone-800/60'
                 }`}
@@ -136,12 +213,13 @@ export const FourPillarsView: React.FC<FourPillarsViewProps> = ({
         </div>
       </div>
 
-      {/* Grid or Single Pillar View */}
+      {/* Grid or Single Pillar View Tabpanel */}
       <div
+        id={panelId}
+        role="tabpanel"
+        aria-labelledby={activeTabId}
         className={`grid gap-6 ${
-          activeTab === 'all'
-            ? 'grid-cols-1 md:grid-cols-2'
-            : 'grid-cols-1'
+          activeTab === 'all' ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'
         }`}
       >
         {pillarConfig
@@ -149,6 +227,9 @@ export const FourPillarsView: React.FC<FourPillarsViewProps> = ({
           .map((pillar) => {
             const Icon = pillar.icon;
             const data = pillar.data;
+            const verifiedCount = data.sources.filter(
+              (s) => s.verificationStatus === 'Verified Retrieved'
+            ).length;
 
             return (
               <div
@@ -193,7 +274,9 @@ export const FourPillarsView: React.FC<FourPillarsViewProps> = ({
                   <ul className="space-y-1.5 text-xs text-stone-300">
                     {data.keyFindings.map((finding, idx) => (
                       <li key={idx} className="flex items-start gap-2">
-                        <span className="text-amber-500 font-mono text-[11px] shrink-0 mt-0.5">·</span>
+                        <span className="text-amber-500 font-mono text-[11px] shrink-0 mt-0.5">
+                          ·
+                        </span>
                         <span className="leading-relaxed">{finding}</span>
                       </li>
                     ))}
@@ -203,76 +286,105 @@ export const FourPillarsView: React.FC<FourPillarsViewProps> = ({
                 {/* Primary Source Cards */}
                 <div className="space-y-3 pt-2">
                   <span className="text-[10px] font-mono uppercase tracking-wider text-stone-400 block">
-                    Verified Citations & Excerpts ({data.sources.length})
+                    {verifiedCount > 0
+                      ? `Citations & Excerpts (${data.sources.length} · ${verifiedCount} verified)`
+                      : `Citations & Excerpts (${data.sources.length})`}
                   </span>
                   <div className="space-y-2.5">
-                    {data.sources.map((source) => (
-                      <div
-                        key={source.id}
-                        className="p-3.5 rounded-lg bg-stone-950/60 border border-stone-800 hover:border-stone-700 transition-all space-y-2 text-xs"
-                      >
-                        <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <span className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getTierBadge(source.tier)}`}>
-                            {source.tierLabel}
-                          </span>
-                          <span className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getStanceColor(source.stance)}`}>
-                            {source.stance}
-                          </span>
-                        </div>
+                    {data.sources.map((source) => {
+                      const safeOnlineSourceUrl = sanitizeHttpUrl(source.onlineSourceUrl);
+                      const verificationBadge = source.verificationStatus
+                        ? getVerificationBadge(source.verificationStatus)
+                        : null;
 
-                        <div>
-                          <h5 className="font-serif font-bold text-sm text-stone-100 leading-snug">
-                            {source.title}
-                          </h5>
-                          <p className="text-[11px] text-stone-400 mt-0.5">
-                            {source.authorOrSource} ({source.yearOrEra}) · <span className="italic">{source.work}</span>
-                          </p>
-                        </div>
-
-                        {/* Quoted Excerpt */}
-                        <blockquote className="border-l-2 border-amber-600/70 pl-2.5 py-0.5 font-scholarly text-stone-300 italic text-[13px] leading-relaxed line-clamp-3">
-                          "{source.primaryExcerpt}"
-                        </blockquote>
-
-                        {/* Extended Context Indicator & Actions */}
-                        <div className="pt-1 flex items-center justify-between flex-wrap gap-2 text-[11px]">
-                          <div className="flex items-center gap-2">
-                            {source.sourcePlatform && (
-                              <span className="text-[10px] font-mono text-sky-400 bg-sky-950/60 px-1.5 py-0.2 rounded border border-sky-800/60">
-                                {source.sourcePlatform}
-                              </span>
-                            )}
-                            {source.manuscriptOrCatalogId && (
-                              <span className="text-[10px] font-mono text-stone-500 truncate max-w-[180px]">
-                                {source.manuscriptOrCatalogId}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="flex items-center gap-2 ml-auto">
-                            {source.onlineSourceUrl && (
-                              <a
-                                href={source.onlineSourceUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 text-[10px] font-mono text-sky-300 hover:text-sky-200 transition-colors"
-                                title="Open digital text on Google / Archive"
+                      return (
+                        <div
+                          key={source.id}
+                          className="p-3.5 rounded-lg bg-stone-950/60 border border-stone-800 hover:border-stone-700 transition-all space-y-2 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getTierBadge(
+                                  source.tier
+                                )}`}
                               >
-                                <span>Source Scan</span>
-                                <ExternalLink className="w-3 h-3" />
-                              </a>
-                            )}
-                            <button
-                              onClick={() => onSelectSource(source)}
-                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-400 hover:text-amber-300 transition-colors"
+                                {source.tierLabel}
+                              </span>
+                              {verificationBadge && (
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono ${verificationBadge.cls}`}
+                                >
+                                  <verificationBadge.Icon className="w-3 h-3" />
+                                  <span>{source.verificationStatus}</span>
+                                </span>
+                              )}
+                            </div>
+                            <span
+                              className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getStanceColor(
+                                source.stance
+                              )}`}
                             >
-                              <span>Deep Context Window</span>
-                              <ChevronRight className="w-3.5 h-3.5" />
-                            </button>
+                              {source.stance}
+                            </span>
+                          </div>
+
+                          <div>
+                            <h5 className="font-serif font-bold text-sm text-stone-100 leading-snug">
+                              {source.title}
+                            </h5>
+                            <p className="text-[11px] text-stone-400 mt-0.5">
+                              {source.authorOrSource} ({source.yearOrEra}) ·{' '}
+                              <span className="italic">{source.work}</span>
+                            </p>
+                          </div>
+
+                          {/* Quoted Excerpt */}
+                          <blockquote className="border-l-2 border-amber-600/70 pl-2.5 py-0.5 font-scholarly text-stone-300 italic text-[13px] leading-relaxed line-clamp-3">
+                            "{source.primaryExcerpt}"
+                          </blockquote>
+
+                          {/* Extended Context Indicator & Actions */}
+                          <div className="pt-1 flex items-center justify-between flex-wrap gap-2 text-[11px]">
+                            <div className="flex items-center gap-2">
+                              {source.sourcePlatform && (
+                                <span className="text-[10px] font-mono text-sky-400 bg-sky-950/60 px-1.5 py-0.2 rounded border border-sky-800/60">
+                                  {source.sourcePlatform}
+                                </span>
+                              )}
+                              {source.manuscriptOrCatalogId && (
+                                <span className="text-[10px] font-mono text-stone-500 truncate max-w-[180px]">
+                                  {source.manuscriptOrCatalogId}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2 ml-auto">
+                              {safeOnlineSourceUrl && (
+                                <a
+                                  href={safeOnlineSourceUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[10px] font-mono text-sky-300 hover:text-sky-200 transition-colors"
+                                  title="Open digital text on Google / Archive"
+                                >
+                                  <span>Source Scan</span>
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onSelectSource(source)}
+                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
+                              >
+                                <span>Deep Context Window</span>
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               </div>

@@ -61,6 +61,7 @@ export interface SourceCitation {
   crossEncoderScore?: number | null;
   translationNotes?: string;
   stance: 'Supports' | 'Refutes' | 'Provides Context' | 'Debunked';
+  verificationStatus?: 'Verified Retrieved' | 'Unverified (Model Memory)' | 'Curated Archive';
   urlOrArchiveRef?: string;
   onlineSourceUrl?: string;
   sourcePlatform?: string;
@@ -80,6 +81,7 @@ export interface DomainQueryExpansion {
 }
 
 export interface SearchOptimizationTelemetry {
+  isCuratedArchive?: boolean;
   hybridCandidatesFetched: number;
   bm25SparseWeight: number;
   denseVectorWeight: number;
@@ -117,7 +119,7 @@ export interface FourPillars {
 export interface RecommendedBook {
   title: string;
   author: string;
-  era: 'Early Classical Scholar' | 'Modern Academic Scholar';
+  era: 'Early Classical Scholar' | 'Modern Academic Scholar' | (string & {});
   centuryOrYear: string;
   keyWork: string;
   relevanceExplanation: string;
@@ -270,6 +272,20 @@ export interface VerifyMythLiveResult {
   >;
 }
 
+export type ProvenanceType =
+  | 'primary_source'
+  | 'scholarly'
+  | 'secondary_source'
+  | 'generational_unsourced'
+  | 'unknown';
+
+export interface LinguisticEvidenceSource {
+  title: string;
+  url?: string | null;
+  source: string;
+  snippet?: string;
+}
+
 export type LinguisticStratum = 'Ancient' | 'Historic' | 'Exoteric' | 'Archaeological';
 
 export interface LinguisticRootItem {
@@ -289,6 +305,8 @@ export interface ChatSession {
   title: string;
   topic: string;
   category: ClaimCategory;
+  contextSummary?: string;
+  verifiedCitations?: VerifiedChatCitation[];
   createdAt: string;
   updatedAt: string;
   messages: FollowUpChatMessage[];
