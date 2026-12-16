@@ -1,5 +1,6 @@
 import React from 'react';
-import { AlertTriangle, RefreshCw, RotateCcw } from 'lucide-react';
+import { AlertTriangle, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
+import { resetWorkspaceStorage } from '../utils/storageValidation';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -35,6 +36,13 @@ export class ErrorBoundary extends React.Component<
   };
 
   private handleReloadApp = (): void => {
+    window.location.reload();
+  };
+
+  private handleResetWorkspaceAndReload = (): void => {
+    resetWorkspaceStorage();
+    this.setState({ hasError: false, error: null });
+    this.props.onReset?.();
     window.location.reload();
   };
 
@@ -85,6 +93,14 @@ export class ErrorBoundary extends React.Component<
           >
             <RefreshCw className="w-3.5 h-3.5" />
             <span>Reload App</span>
+          </button>
+          <button
+            type="button"
+            onClick={this.handleResetWorkspaceAndReload}
+            className="px-4 py-2 rounded-lg bg-rose-950/70 hover:bg-rose-900/70 border border-rose-700/70 text-rose-100 text-xs font-mono font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5 text-rose-300" />
+            <span>Reset Workspace Data &amp; Reload</span>
           </button>
         </div>
       </div>

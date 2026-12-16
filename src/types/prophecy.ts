@@ -61,7 +61,14 @@ export interface SourceCitation {
   crossEncoderScore?: number | null;
   translationNotes?: string;
   stance: 'Supports' | 'Refutes' | 'Provides Context' | 'Debunked';
-  verificationStatus?: 'Verified Retrieved' | 'Unverified (Model Memory)' | 'Curated Archive';
+  verificationStatus?:
+    | 'Verified Retrieved'
+    | 'Unverified (Model Memory)'
+    | 'Unverified Lead'
+    | 'Curated Archive';
+  quoteVerified?: boolean;
+  verified?: boolean;
+  sourceBadge?: string;
   urlOrArchiveRef?: string;
   onlineSourceUrl?: string;
   sourcePlatform?: string;
@@ -107,6 +114,7 @@ export interface PillarEvaluation {
   evidenceStatus: string;
   keyFindings: string[];
   sources: SourceCitation[];
+  unverifiedLeads?: SourceCitation[];
 }
 
 export interface FourPillars {
@@ -178,6 +186,7 @@ export interface GoogleSearchResult {
 }
 
 export interface FastSearchResponse {
+  reportId?: string;
   query: string;
   category: string;
   timestamp: string;
@@ -310,4 +319,10 @@ export interface ChatSession {
   createdAt: string;
   updatedAt: string;
   messages: FollowUpChatMessage[];
+}
+
+export interface AuthSessionStatus {
+  authenticated: boolean;
+  authRequired: boolean;
+  misconfigured?: boolean;
 }

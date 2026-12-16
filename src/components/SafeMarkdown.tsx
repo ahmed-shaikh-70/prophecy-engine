@@ -6,80 +6,316 @@ interface SafeMarkdownProps {
   className?: string;
 }
 
-const INLINE_TOKEN_SOURCE =
-  /`([^`]+)`|\[([^\]]+)\]\(\s*((?:[^()]|\([^()]*\))*)\s*\)|\*\*([^*]+?)\*\*|\*(\S(?:[^*]*?\S)?)\*/.source;
+export type InlineToken =
+  | { type: 'text'; text: string }
+  | { type: 'code'; text: string }
+  | { type: 'link'; label: string; url: string }
+  | { type: 'bold'; content: string }
+  | { type: 'italic'; content: string };
 
-function renderInline(text: string, keyPrefix: string, depth = 0): React.ReactNode[] {
-  if (depth > 8) {
-    return [text];
+const WHITESPACE_RE = /\s/;
+const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+const MAX_LINK_SCAN_LEN = 4096;
+
+function isWhitespaceChar(ch: string | undefined): boolean {
+  return ch !== undefined && WHITESPACE_RE.test(ch);
+}
+
+function isWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && WORD_CHAR_RE.test(ch);
+}
+
+function tryParseLinkAt(
+  text: string,
+  start: number,
+  lastCloseParenIdx: number
+): { label: string; url: string; endIndex: number } | null {
+  const limit = Math.min(text.length, start + MAX_LINK_SCAN_LEN);
+  let bracketDepth = 1;
+  let closeBracketIdx = -1;
+
+  for (let j = start + 1; j < limit; j++) {
+    const ch = text[j];
+    if (ch === '\\' && j + 1 < limit) {
+      j += 1;
+      continue;
+    }
+    if (ch === '\n' || ch === '\r') {
+      return null;
+    }
+    if (ch === '[') {
+      bracketDepth += 1;
+    } else if (ch === ']') {
+      bracketDepth -= 1;
+      if (bracketDepth === 0) {
+        closeBracketIdx = j;
+        break;
+      }
+    }
   }
-  const nodes: React.ReactNode[] = [];
-  const tokenRe = new RegExp(INLINE_TOKEN_SOURCE, 'g');
-  let lastIndex = 0;
-  let tokenIdx = 0;
 
-  let match: RegExpExecArray | null;
+  if (
+    closeBracketIdx <= start + 1 ||
+    closeBracketIdx + 1 >= limit ||
+    text[closeBracketIdx + 1] !== '('
+  ) {
+    return null;
+  }
 
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(text.slice(lastIndex, match.index));
+  const urlStart = closeBracketIdx + 2;
+  if (lastCloseParenIdx < urlStart) {
+    return null;
+  }
+
+  const urlLimit = Math.min(limit, lastCloseParenIdx + 1);
+  let parenDepth = 1;
+
+  for (let k = urlStart; k < urlLimit; k++) {
+    const ch = text[k];
+    if (ch === '\\' && k + 1 < urlLimit) {
+      k += 1;
+      continue;
+    }
+    if (ch === '\n' || ch === '\r') {
+      return null;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+    } else if (ch === ')') {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        return {
+          label: text.slice(start + 1, closeBracketIdx),
+          url: text.slice(urlStart, k).trim(),
+          endIndex: k + 1,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+function findClosingBold(text: string, openIdx: number): { closeIdx: number; exhausted: boolean } {
+  if (openIdx + 2 >= text.length || isWhitespaceChar(text[openIdx + 2])) {
+    return { closeIdx: -1, exhausted: false };
+  }
+
+  for (let k = openIdx + 2; k < text.length - 1; k++) {
+    const ch = text[k];
+    if (ch === '`') {
+      const closeTick = text.indexOf('`', k + 1);
+      if (closeTick !== -1) {
+        k = closeTick;
+      }
+      continue;
+    }
+    if (ch === '*' && text[k + 1] === '*') {
+      let runEnd = k + 1;
+      while (runEnd + 1 < text.length && text[runEnd + 1] === '*') {
+        runEnd += 1;
+      }
+      const closeStart = runEnd - 1;
+      if (closeStart > openIdx + 2 && !isWhitespaceChar(text[closeStart - 1])) {
+        return { closeIdx: closeStart, exhausted: false };
+      }
+      k = runEnd;
+    }
+  }
+
+  return { closeIdx: -1, exhausted: true };
+}
+
+function canOpenItalic(text: string, openIdx: number): boolean {
+  if (openIdx > 0 && text[openIdx - 1] === '*') return false;
+  const nextChar = text[openIdx + 1];
+  if (nextChar === undefined || nextChar === '*' || isWhitespaceChar(nextChar)) {
+    return false;
+  }
+  const prevChar = openIdx > 0 ? text[openIdx - 1] : undefined;
+  return !isWordChar(prevChar);
+}
+
+function canCloseItalic(text: string, closeIdx: number, openIdx: number): boolean {
+  if (closeIdx <= openIdx + 1) return false;
+  if (text[closeIdx - 1] === '*' || text[closeIdx + 1] === '*') return false;
+  if (isWhitespaceChar(text[closeIdx - 1])) return false;
+  const nextChar = closeIdx + 1 < text.length ? text[closeIdx + 1] : undefined;
+  return !isWordChar(nextChar);
+}
+
+function findClosingItalic(text: string, openIdx: number): { closeIdx: number; exhausted: boolean } {
+  for (let k = openIdx + 1; k < text.length; k++) {
+    const ch = text[k];
+    if (ch === '`') {
+      const closeTick = text.indexOf('`', k + 1);
+      if (closeTick !== -1) {
+        k = closeTick;
+      }
+      continue;
+    }
+    if (ch === '*') {
+      if (text[k + 1] === '*') {
+        while (k + 1 < text.length && text[k + 1] === '*') {
+          k += 1;
+        }
+        continue;
+      }
+      if (canCloseItalic(text, k, openIdx)) {
+        return { closeIdx: k, exhausted: false };
+      }
+      // Unpaired single '*' (e.g., separate proto-form *word1 ... *word2) aborts this range
+      return { closeIdx: -1, exhausted: false };
+    }
+  }
+  return { closeIdx: -1, exhausted: true };
+}
+
+/**
+ * Linear O(n) inline Markdown tokenizer with zero backtracking regexes.
+ * Protects Semitic/Indo-European proto-forms (*baʿl, *ʾil, *k-t-b) from false italic spans.
+ */
+export function tokenizeInlineMarkdown(text: string): InlineToken[] {
+  const tokens: InlineToken[] = [];
+  if (!text) return tokens;
+
+  const lastCloseParenIdx = text.lastIndexOf(')');
+  let noBoldAfter = text.length;
+  let noItalicAfter = text.length;
+  let textStart = 0;
+  let i = 0;
+
+  const flushText = (endIdx: number) => {
+    if (endIdx > textStart) {
+      tokens.push({ type: 'text', text: text.slice(textStart, endIdx) });
+    }
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    if (ch === '`') {
+      const closeTick = text.indexOf('`', i + 1);
+      if (closeTick > i + 1) {
+        flushText(i);
+        tokens.push({ type: 'code', text: text.slice(i + 1, closeTick) });
+        i = closeTick + 1;
+        textStart = i;
+        continue;
+      }
+      i += 1;
+      continue;
     }
 
-    const key = `${keyPrefix}-${tokenIdx++}`;
-    const [, codeText, linkLabel, linkUrl, boldText, italicText] = match;
+    if (ch === '[' && lastCloseParenIdx > i) {
+      const link = tryParseLinkAt(text, i, lastCloseParenIdx);
+      if (link) {
+        flushText(i);
+        tokens.push({ type: 'link', label: link.label, url: link.url });
+        i = link.endIndex;
+        textStart = i;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
 
-    if (codeText !== undefined) {
-      nodes.push(
-        <code
-          key={key}
-          className="px-1.5 py-0.5 rounded bg-stone-950 border border-stone-800 text-amber-300 font-mono text-[0.85em]"
-        >
-          {codeText}
-        </code>
-      );
-    } else if (linkLabel !== undefined) {
-      const safeHref = sanitizeHttpUrl(linkUrl);
-      if (safeHref) {
-        nodes.push(
-          <a
+    if (ch === '*' && text[i + 1] === '*') {
+      if (i < noBoldAfter) {
+        const { closeIdx, exhausted } = findClosingBold(text, i);
+        if (closeIdx !== -1) {
+          flushText(i);
+          tokens.push({ type: 'bold', content: text.slice(i + 2, closeIdx) });
+          i = closeIdx + 2;
+          textStart = i;
+          continue;
+        }
+        if (exhausted) {
+          noBoldAfter = i;
+        }
+      }
+      i += 2;
+      continue;
+    }
+
+    if (ch === '*' && i < noItalicAfter && canOpenItalic(text, i)) {
+      const { closeIdx, exhausted } = findClosingItalic(text, i);
+      if (closeIdx !== -1) {
+        flushText(i);
+        tokens.push({ type: 'italic', content: text.slice(i + 1, closeIdx) });
+        i = closeIdx + 1;
+        textStart = i;
+        continue;
+      }
+      if (exhausted) {
+        noItalicAfter = i;
+      }
+      i += 1;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  flushText(text.length);
+  return tokens;
+}
+
+function renderInline(text: string, keyPrefix: string, depth = 0): React.ReactNode[] {
+  if (depth > 8 || !text) {
+    return text ? [text] : [];
+  }
+
+  const tokens = tokenizeInlineMarkdown(text);
+  return tokens.map((token, tokenIdx) => {
+    const key = `${keyPrefix}-${tokenIdx}`;
+    switch (token.type) {
+      case 'text':
+        return token.text;
+      case 'code':
+        return (
+          <code
             key={key}
-            href={safeHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-amber-300 hover:text-amber-200 underline decoration-amber-600/70 underline-offset-2 transition-colors"
+            className="px-1.5 py-0.5 rounded bg-stone-950 border border-stone-800 text-amber-300 font-mono text-[0.85em]"
           >
-            {renderInline(linkLabel, `${key}-lnk`, depth + 1)}
-          </a>
+            {token.text}
+          </code>
         );
-      } else {
-        nodes.push(
+      case 'link': {
+        const safeHref = sanitizeHttpUrl(token.url);
+        if (safeHref) {
+          return (
+            <a
+              key={key}
+              href={safeHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-amber-300 hover:text-amber-200 underline decoration-amber-600/70 underline-offset-2 transition-colors"
+            >
+              {renderInline(token.label, `${key}-lnk`, depth + 1)}
+            </a>
+          );
+        }
+        return (
           <span key={key} className="text-stone-300">
-            {renderInline(linkLabel, `${key}-txt`, depth + 1)}
+            {renderInline(token.label, `${key}-txt`, depth + 1)}
           </span>
         );
       }
-    } else if (boldText !== undefined) {
-      nodes.push(
-        <strong key={key} className="font-semibold text-stone-100">
-          {renderInline(boldText, `${key}-b`, depth + 1)}
-        </strong>
-      );
-    } else if (italicText !== undefined) {
-      nodes.push(
-        <em key={key} className="italic text-stone-200">
-          {renderInline(italicText, `${key}-i`, depth + 1)}
-        </em>
-      );
+      case 'bold':
+        return (
+          <strong key={key} className="font-semibold text-stone-100">
+            {renderInline(token.content, `${key}-b`, depth + 1)}
+          </strong>
+        );
+      case 'italic':
+        return (
+          <em key={key} className="italic text-stone-200">
+            {renderInline(token.content, `${key}-i`, depth + 1)}
+          </em>
+        );
     }
-
-    lastIndex = match.index + match[0].length;
-  }
-
-  if (lastIndex < text.length) {
-    nodes.push(text.slice(lastIndex));
-  }
-
-  return nodes;
+  });
 }
 
 const HEADING_RE = /^(#{1,3})\s+(.+)$/;

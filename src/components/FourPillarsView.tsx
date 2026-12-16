@@ -116,26 +116,38 @@ export const FourPillarsView: React.FC<FourPillarsViewProps> = ({
   };
 
   const getVerificationBadge = (
-    status: NonNullable<SourceCitation['verificationStatus']>
+    source: SourceCitation
   ) => {
-    switch (status) {
-      case 'Verified Retrieved':
-        return {
-          cls: 'text-emerald-300 bg-emerald-950/70 border-emerald-700/60',
-          Icon: CheckCircle2,
-        };
-      case 'Curated Archive':
-        return {
-          cls: 'text-sky-300 bg-sky-950/70 border-sky-700/60',
-          Icon: Info,
-        };
-      case 'Unverified (Model Memory)':
-      default:
-        return {
-          cls: 'text-amber-300 bg-amber-950/70 border-amber-700/60',
-          Icon: AlertTriangle,
-        };
+    if (source.verificationStatus === 'Verified Retrieved' || source.quoteVerified === true) {
+      return {
+        label: 'Verified Retrieved',
+        cls: 'text-emerald-300 bg-emerald-950/70 border-emerald-700/60',
+        Icon: CheckCircle2,
+      };
     }
+    if (source.verificationStatus === 'Curated Archive') {
+      return {
+        label: 'Curated Archive',
+        cls: 'text-sky-300 bg-sky-950/70 border-sky-700/60',
+        Icon: Info,
+      };
+    }
+    if (
+      source.verificationStatus === 'Unverified (Model Memory)' ||
+      source.verificationStatus === 'Unverified Lead' ||
+      source.sourceBadge === 'Unverified Lead'
+    ) {
+      return {
+        label:
+          source.sourceBadge ||
+          (source.verificationStatus === 'Unverified Lead'
+            ? 'Unverified Lead'
+            : 'Unverified (Model Memory)'),
+        cls: 'text-amber-300 bg-amber-950/70 border-amber-700/60',
+        Icon: AlertTriangle,
+      };
+    }
+    return null;
   };
 
   const panelId = `${tabIdPrefix}-panel`;
@@ -227,8 +239,11 @@ export const FourPillarsView: React.FC<FourPillarsViewProps> = ({
           .map((pillar) => {
             const Icon = pillar.icon;
             const data = pillar.data;
+            const unverifiedLeads = Array.isArray(data.unverifiedLeads)
+              ? data.unverifiedLeads
+              : [];
             const verifiedCount = data.sources.filter(
-              (s) => s.verificationStatus === 'Verified Retrieved'
+              (s) => s.verificationStatus === 'Verified Retrieved' || s.quoteVerified === true
             ).length;
 
             return (
@@ -287,106 +302,204 @@ export const FourPillarsView: React.FC<FourPillarsViewProps> = ({
                 <div className="space-y-3 pt-2">
                   <span className="text-[10px] font-mono uppercase tracking-wider text-stone-400 block">
                     {verifiedCount > 0
-                      ? `Citations & Excerpts (${data.sources.length} · ${verifiedCount} verified)`
+                      ? `Citations & Excerpts (${data.sources.length} · ${verifiedCount} Verified Retrieved)`
                       : `Citations & Excerpts (${data.sources.length})`}
                   </span>
-                  <div className="space-y-2.5">
-                    {data.sources.map((source) => {
-                      const safeOnlineSourceUrl = sanitizeHttpUrl(source.onlineSourceUrl);
-                      const verificationBadge = source.verificationStatus
-                        ? getVerificationBadge(source.verificationStatus)
-                        : null;
+                  {data.sources.length === 0 ? (
+                    <div className="p-3 rounded-lg bg-stone-950/50 border border-stone-800/80 text-xs font-mono text-stone-400">
+                      No verbatim-verified citations retrieved in this pillar.
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {data.sources.map((source) => {
+                        const safeOnlineSourceUrl = sanitizeHttpUrl(source.onlineSourceUrl);
+                        const verificationBadge = getVerificationBadge(source);
 
-                      return (
-                        <div
-                          key={source.id}
-                          className="p-3.5 rounded-lg bg-stone-950/60 border border-stone-800 hover:border-stone-700 transition-all space-y-2 text-xs"
-                        >
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <div className="flex items-center gap-1.5 flex-wrap">
+                        return (
+                          <div
+                            key={source.id}
+                            className="p-3.5 rounded-lg bg-stone-950/60 border border-stone-800 hover:border-stone-700 transition-all space-y-2 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getTierBadge(
+                                    source.tier
+                                  )}`}
+                                >
+                                  {source.tierLabel}
+                                </span>
+                                {verificationBadge && (
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono ${verificationBadge.cls}`}
+                                  >
+                                    <verificationBadge.Icon className="w-3 h-3" />
+                                    <span>{verificationBadge.label}</span>
+                                  </span>
+                                )}
+                              </div>
                               <span
-                                className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getTierBadge(
-                                  source.tier
+                                className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getStanceColor(
+                                  source.stance
                                 )}`}
                               >
-                                {source.tierLabel}
+                                {source.stance}
                               </span>
-                              {verificationBadge && (
-                                <span
-                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono ${verificationBadge.cls}`}
+                            </div>
+
+                            <div>
+                              <h5 className="font-serif font-bold text-sm text-stone-100 leading-snug">
+                                {source.title}
+                              </h5>
+                              <p className="text-[11px] text-stone-400 mt-0.5">
+                                {source.authorOrSource} ({source.yearOrEra}) ·{' '}
+                                <span className="italic">{source.work}</span>
+                              </p>
+                            </div>
+
+                            {/* Quoted Excerpt */}
+                            <blockquote className="border-l-2 border-amber-600/70 pl-2.5 py-0.5 font-scholarly text-stone-300 italic text-[13px] leading-relaxed line-clamp-3">
+                              "{source.primaryExcerpt}"
+                            </blockquote>
+
+                            {/* Extended Context Indicator & Actions */}
+                            <div className="pt-1 flex items-center justify-between flex-wrap gap-2 text-[11px]">
+                              <div className="flex items-center gap-2">
+                                {source.sourcePlatform && (
+                                  <span className="text-[10px] font-mono text-sky-400 bg-sky-950/60 px-1.5 py-0.2 rounded border border-sky-800/60">
+                                    {source.sourcePlatform}
+                                  </span>
+                                )}
+                                {source.manuscriptOrCatalogId && (
+                                  <span className="text-[10px] font-mono text-stone-500 truncate max-w-[180px]">
+                                    {source.manuscriptOrCatalogId}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-2 ml-auto">
+                                {safeOnlineSourceUrl && (
+                                  <a
+                                    href={safeOnlineSourceUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-[10px] font-mono text-sky-300 hover:text-sky-200 transition-colors"
+                                    title="Open digital text on Google / Archive"
+                                  >
+                                    <span>Source Scan</span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectSource(source)}
+                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
                                 >
-                                  <verificationBadge.Icon className="w-3 h-3" />
-                                  <span>{source.verificationStatus}</span>
-                                </span>
-                              )}
-                            </div>
-                            <span
-                              className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getStanceColor(
-                                source.stance
-                              )}`}
-                            >
-                              {source.stance}
-                            </span>
-                          </div>
-
-                          <div>
-                            <h5 className="font-serif font-bold text-sm text-stone-100 leading-snug">
-                              {source.title}
-                            </h5>
-                            <p className="text-[11px] text-stone-400 mt-0.5">
-                              {source.authorOrSource} ({source.yearOrEra}) ·{' '}
-                              <span className="italic">{source.work}</span>
-                            </p>
-                          </div>
-
-                          {/* Quoted Excerpt */}
-                          <blockquote className="border-l-2 border-amber-600/70 pl-2.5 py-0.5 font-scholarly text-stone-300 italic text-[13px] leading-relaxed line-clamp-3">
-                            "{source.primaryExcerpt}"
-                          </blockquote>
-
-                          {/* Extended Context Indicator & Actions */}
-                          <div className="pt-1 flex items-center justify-between flex-wrap gap-2 text-[11px]">
-                            <div className="flex items-center gap-2">
-                              {source.sourcePlatform && (
-                                <span className="text-[10px] font-mono text-sky-400 bg-sky-950/60 px-1.5 py-0.2 rounded border border-sky-800/60">
-                                  {source.sourcePlatform}
-                                </span>
-                              )}
-                              {source.manuscriptOrCatalogId && (
-                                <span className="text-[10px] font-mono text-stone-500 truncate max-w-[180px]">
-                                  {source.manuscriptOrCatalogId}
-                                </span>
-                              )}
-                            </div>
-
-                            <div className="flex items-center gap-2 ml-auto">
-                              {safeOnlineSourceUrl && (
-                                <a
-                                  href={safeOnlineSourceUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 text-[10px] font-mono text-sky-300 hover:text-sky-200 transition-colors"
-                                  title="Open digital text on Google / Archive"
-                                >
-                                  <span>Source Scan</span>
-                                  <ExternalLink className="w-3 h-3" />
-                                </a>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => onSelectSource(source)}
-                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
-                              >
-                                <span>Deep Context Window</span>
-                                <ChevronRight className="w-3.5 h-3.5" />
-                              </button>
+                                  <span>Deep Context Window</span>
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
+
+                {/* Secondary Section: Unverified Leads Outside Retrieved Corpus */}
+                {unverifiedLeads.length > 0 && (
+                  <div className="space-y-2.5 pt-3 border-t border-amber-800/40">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="inline-flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-amber-300 font-semibold">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                        <span>
+                          Unverified Leads / Outside Retrieved Corpus ({unverifiedLeads.length})
+                        </span>
+                      </span>
+                      <span className="text-[10px] font-mono text-stone-400">
+                        Not verbatim-verified against retrieved text
+                      </span>
+                    </div>
+                    <div className="space-y-2">
+                      {unverifiedLeads.map((lead) => {
+                        const safeLeadUrl = sanitizeHttpUrl(lead.onlineSourceUrl);
+                        return (
+                          <div
+                            key={lead.id}
+                            className="p-3 rounded-lg bg-amber-950/15 border border-amber-800/40 space-y-2 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getTierBadge(
+                                    lead.tier
+                                  )}`}
+                                >
+                                  {lead.tierLabel}
+                                </span>
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono text-amber-300 bg-amber-950/60 border-amber-700/50">
+                                  <AlertTriangle className="w-3 h-3" />
+                                  <span>{lead.sourceBadge || 'Unverified Lead'}</span>
+                                </span>
+                              </div>
+                              <span
+                                className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getStanceColor(
+                                  lead.stance
+                                )}`}
+                              >
+                                {lead.stance}
+                              </span>
+                            </div>
+
+                            <div>
+                              <h5 className="font-serif font-bold text-sm text-stone-200 leading-snug">
+                                {lead.title}
+                              </h5>
+                              <p className="text-[11px] text-stone-400 mt-0.5">
+                                {lead.authorOrSource} ({lead.yearOrEra}) ·{' '}
+                                <span className="italic">{lead.work}</span>
+                              </p>
+                            </div>
+
+                            <blockquote className="border-l-2 border-stone-700 pl-2.5 py-0.5 font-scholarly text-stone-400 italic text-[13px] leading-relaxed line-clamp-3">
+                              "{lead.primaryExcerpt}"
+                            </blockquote>
+
+                            <div className="pt-1 flex items-center justify-between flex-wrap gap-2 text-[11px]">
+                              {lead.sourcePlatform && (
+                                <span className="text-[10px] font-mono text-stone-400 bg-stone-900 px-1.5 py-0.2 rounded border border-stone-800">
+                                  {lead.sourcePlatform}
+                                </span>
+                              )}
+                              <div className="flex items-center gap-2 ml-auto">
+                                {safeLeadUrl && (
+                                  <a
+                                    href={safeLeadUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-[10px] font-mono text-stone-300 hover:text-amber-300 transition-colors"
+                                  >
+                                    <span>External Lead</span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectSource(lead)}
+                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-300/90 hover:text-amber-200 transition-colors cursor-pointer"
+                                >
+                                  <span>Inspect Lead</span>
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })}

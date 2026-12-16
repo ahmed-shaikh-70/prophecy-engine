@@ -1,10 +1,17 @@
 import logging
 import re
+import unicodedata
 from typing import List
 
 from google.genai import types
 
-from .config import get_fast_model, get_genai_client, with_retry
+from .config import (
+    get_fast_model,
+    get_genai_client,
+    get_model_chain,
+    log_gemini_usage,
+    with_retry,
+)
 from .schemas import (
     CrossLinguisticExpansion,
     IntentRouterResponse,
@@ -74,13 +81,40 @@ _STOPWORDS = frozenset(
 )
 
 
+def _iter_unicode_terms(text: str) -> List[str]:
+    """
+    Extract word/script tokens preserving all Unicode letters, numbers, and combining marks
+    (Latin, Arabic, Hebrew, Greek, Cyrillic, CJK, etc.) plus internal apostrophes/hyphens.
+    """
+    tokens: List[str] = []
+    buf: List[str] = []
+    n = len(text)
+    for i, ch in enumerate(text):
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "N", "M"):
+            buf.append(ch)
+        elif ch in ("'", "’", "-") and buf and i + 1 < n and unicodedata.category(text[i + 1])[0] in ("L", "N", "M"):
+            buf.append(ch)
+        else:
+            if buf:
+                tokens.append("".join(buf))
+                buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
 def _extract_topic_terms(prompt: str, max_terms: int = 6) -> List[str]:
-    cleaned = re.sub(r"\s+", " ", (prompt or "").strip())
-    tokens = re.findall(r"[A-Za-z0-9'-]{3,}", cleaned)
+    cleaned = unicodedata.normalize("NFKC", re.sub(r"\s+", " ", (prompt or "").strip()))
+    tokens = _iter_unicode_terms(cleaned)
     seen: set[str] = set()
     terms: List[str] = []
     for tok in tokens:
+        if not any(unicodedata.category(c)[0] in ("L", "N") for c in tok):
+            continue
         low = tok.lower()
+        if tok.isascii() and len(tok) < 3:
+            continue
         if low in _STOPWORDS or low in seen:
             continue
         seen.add(low)
@@ -94,7 +128,7 @@ def _extract_topic_terms(prompt: str, max_terms: int = 6) -> List[str]:
 
 def build_default_sub_queries(prompt: str) -> SubQueries:
     """Derive neutral, topic-agnostic 4-pillar search vectors directly from prompt."""
-    base = re.sub(r"\s+", " ", (prompt or "").strip())
+    base = unicodedata.normalize("NFKC", re.sub(r"\s+", " ", (prompt or "").strip()))
     return SubQueries(
         academic_literature=f"{base} peer-reviewed historiography archaeology anthropology",
         historical_manuscripts=f"{base} primary manuscript archive codex inscription",
@@ -105,7 +139,7 @@ def build_default_sub_queries(prompt: str) -> SubQueries:
 
 def build_default_expansion(prompt: str) -> CrossLinguisticExpansion:
     """Derive neutral cross-linguistic expansion metadata directly from prompt."""
-    base = re.sub(r"\s+", " ", (prompt or "").strip())
+    base = unicodedata.normalize("NFKC", re.sub(r"\s+", " ", (prompt or "").strip()))
     terms = _extract_topic_terms(base)
     anchor = " ".join(terms[:4]) if terms else base[:80]
     return CrossLinguisticExpansion(
@@ -158,23 +192,27 @@ def route_intent(prompt: str) -> IntentRouterResponse:
 
     client = get_genai_client()
     if client is not None:
-        try:
-            response = with_retry(
-                lambda: client.models.generate_content(
-                    model=get_fast_model(),
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        response_mime_type="application/json",
-                        response_schema=IntentRouterResponse,
-                        temperature=0.1,
-                    ),
+        models_to_try = get_model_chain(prefer_reasoning=False) or [get_fast_model()]
+        for model_name in models_to_try:
+            try:
+                response = with_retry(
+                    lambda m=model_name: client.models.generate_content(
+                        model=m,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            system_instruction=system_instruction,
+                            response_mime_type="application/json",
+                            response_schema=IntentRouterResponse,
+                            temperature=0.1,
+                            max_output_tokens=1024,
+                        ),
+                    )
                 )
-            )
-            if response.text:
-                return IntentRouterResponse.model_validate_json(response.text)
-        except Exception as exc:
-            logger.warning("Router fallback triggered: %s", exc)
+                log_gemini_usage("route_intent", model_name, response)
+                if response.text:
+                    return IntentRouterResponse.model_validate_json(response.text)
+            except Exception as exc:
+                logger.warning("Router fallback triggered (%s): %s", model_name, exc)
 
     # Neutral, topic-agnostic deterministic fallback if API key is missing or failed
     low = (prompt or "").lower()

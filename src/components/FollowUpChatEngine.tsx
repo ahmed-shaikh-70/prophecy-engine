@@ -1,4 +1,6 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useChat } from '@ai-sdk/react';
+import { DefaultChatTransport, type UIMessage } from 'ai';
 import {
   MessageSquare,
   Send,
@@ -11,6 +13,7 @@ import {
   PanelRightOpen,
   ExternalLink,
   BookOpen,
+  Square,
 } from 'lucide-react';
 import {
   ChatSession,
@@ -21,9 +24,18 @@ import {
 } from '../types/prophecy';
 import { apiFetch, extractApiError } from '../utils/apiClient';
 import { sanitizeHttpUrl } from '../utils/sanitizeUrl';
+import {
+  clampText,
+  MAX_CATEGORY_LEN,
+  MAX_CHAT_QUESTION_LEN,
+  MAX_CHAT_TURN_LEN,
+  MAX_CONTEXT_SUMMARY_LEN,
+  MAX_QUERY_LEN,
+  MAX_REPORT_ID_LEN,
+} from '../utils/validationLimits';
 import { SafeMarkdown } from './SafeMarkdown';
 
-interface FollowUpChatEngineProps {
+export interface FollowUpChatEngineProps {
   reportId: string;
   activeTopic: string;
   category: ClaimCategory;
@@ -37,7 +49,126 @@ interface FollowUpChatEngineProps {
   onOpenDrawer: () => void;
 }
 
-export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
+function toUiMessages(messages: FollowUpChatMessage[]): UIMessage[] {
+  return messages.map((msg) => {
+    const parts: UIMessage['parts'] = [{ type: 'text', text: msg.content }];
+    if (msg.role === 'assistant' && Array.isArray(msg.sources)) {
+      for (const src of msg.sources) {
+        const safeUrl = sanitizeHttpUrl(src.url);
+        if (safeUrl) {
+          parts.push({
+            type: 'source-url',
+            sourceId: `${msg.id}-${safeUrl}`,
+            url: safeUrl,
+            title: src.title,
+          });
+        }
+      }
+    }
+    return {
+      id: msg.id,
+      role: msg.role,
+      parts,
+    };
+  });
+}
+
+function extractMessageText(message: UIMessage): string {
+  if (!Array.isArray(message.parts)) return '';
+  return message.parts
+    .filter(
+      (part): part is Extract<UIMessage['parts'][number], { type: 'text' }> =>
+        part.type === 'text' && typeof part.text === 'string'
+    )
+    .map((part) => part.text)
+    .join('');
+}
+
+function extractMessageSources(
+  message: UIMessage,
+  persistedMessage?: FollowUpChatMessage,
+  verifiedCitations?: VerifiedChatCitation[]
+): FollowUpSourceLink[] {
+  const fromParts: FollowUpSourceLink[] = [];
+  const seenUrls = new Set<string>();
+
+  if (Array.isArray(message.parts)) {
+    for (const part of message.parts) {
+      if (part.type !== 'source-url') continue;
+      const safeUrl = sanitizeHttpUrl(part.url);
+      if (!safeUrl) continue;
+      const normUrl = safeUrl.toLowerCase();
+      if (seenUrls.has(normUrl)) continue;
+      seenUrls.add(normUrl);
+
+      const matchedCitation = verifiedCitations?.find(
+        (c) => sanitizeHttpUrl(c.url)?.toLowerCase() === normUrl
+      );
+      const sourceName = (
+        matchedCitation?.sourcePlatform ||
+        matchedCitation?.work ||
+        matchedCitation?.authorOrSource ||
+        'Verified Source'
+      ).trim();
+
+      fromParts.push({
+        title: (part.title || matchedCitation?.title || sourceName).trim(),
+        url: safeUrl,
+        sourceName,
+        interpretationNote: matchedCitation?.pillar
+          ? `Cited from ${matchedCitation.pillar} investigation dossier.`
+          : '',
+      });
+    }
+  }
+
+  if (fromParts.length > 0) {
+    return fromParts;
+  }
+
+  if (persistedMessage?.sources && persistedMessage.sources.length > 0) {
+    return persistedMessage.sources.filter((src) => Boolean(sanitizeHttpUrl(src.url)));
+  }
+
+  return [];
+}
+
+function boundUiMessagesForRequest(messages: UIMessage[]): UIMessage[] {
+  return messages.slice(-10).map((msg) => ({
+    ...msg,
+    parts: (msg.parts || [])
+      .filter((part) => part.type === 'text')
+      .map((part) =>
+        part.type === 'text'
+          ? {
+              ...part,
+              text: clampText(part.text, MAX_CHAT_TURN_LEN),
+            }
+          : part
+      ),
+  }));
+}
+
+function boundVerifiedCitations(
+  citations?: VerifiedChatCitation[]
+): VerifiedChatCitation[] {
+  if (!Array.isArray(citations)) return [];
+  return citations.slice(0, 32).map((c) => ({
+    ...(c.id ? { id: clampText(c.id, 120) } : {}),
+    title: clampText(c.title || '', 500),
+    ...(c.authorOrSource ? { authorOrSource: clampText(c.authorOrSource, 500) } : {}),
+    ...(c.work ? { work: clampText(c.work, 500) } : {}),
+    ...(c.yearOrEra ? { yearOrEra: clampText(c.yearOrEra, 500) } : {}),
+    ...(c.pillar ? { pillar: clampText(c.pillar, 120) } : {}),
+    ...(c.tierLabel ? { tierLabel: clampText(c.tierLabel, 120) } : {}),
+    ...(c.stance ? { stance: clampText(c.stance, 120) } : {}),
+    ...(c.excerpt ? { excerpt: clampText(c.excerpt, 2000) } : {}),
+    ...(c.url ? { url: clampText(c.url, 2000) } : {}),
+    ...(c.sourcePlatform ? { sourcePlatform: clampText(c.sourcePlatform, 500) } : {}),
+  }));
+}
+
+const FollowUpChatThread: React.FC<FollowUpChatEngineProps> = ({
   reportId,
   activeTopic,
   category,
@@ -51,28 +182,153 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
   onOpenDrawer,
 }) => {
   const [inputQuestion, setInputQuestion] = useState('');
-  const [isLoading, setIsLoading] = useState(false);
-  const [chatError, setChatError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const abortControllerRef = useRef<AbortController | null>(null);
+  const syncedAssistantIdsRef = useRef<Set<string>>(
+    new Set(activeSession.messages.filter((m) => m.role === 'assistant').map((m) => m.id))
+  );
 
-  const messages = activeSession.messages;
+  const initialMessages = useMemo(
+    () => toUiMessages(activeSession.messages),
+    // Initialize once per mounted session thread (keyed by activeSession.id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeSession.id]
+  );
 
-  // Abort any in-flight /api/v1/chat request when switching sessions or unmounting
+  const persistedById = useMemo(() => {
+    const map = new Map<string, FollowUpChatMessage>();
+    for (const m of activeSession.messages) {
+      map.set(m.id, m);
+    }
+    return map;
+  }, [activeSession.messages]);
+
+  const contextPayloadRef = useRef({
+    reportId,
+    activeTopic,
+    category,
+    contextSummary,
+    verifiedCitations,
+  });
+  contextPayloadRef.current = {
+    reportId,
+    activeTopic,
+    category,
+    contextSummary,
+    verifiedCitations,
+  };
+
+  const transport = useMemo(
+    () =>
+      new DefaultChatTransport<UIMessage>({
+        api: '/api/v1/chat',
+        credentials: 'include',
+        fetch: async (input, init) => {
+          const response = await apiFetch(input, init);
+          if (!response.ok) {
+            const msg = await extractApiError(
+              response,
+              `Chat request failed (${response.status})`
+            );
+            throw new Error(msg);
+          }
+          return response;
+        },
+        prepareSendMessagesRequest: ({ id, messages, trigger, messageId }) => {
+          const ctx = contextPayloadRef.current;
+          const clampedTopic = clampText(ctx.activeTopic.trim(), MAX_QUERY_LEN);
+          return {
+            body: {
+              id,
+              reportId: clampText(ctx.reportId.trim(), MAX_REPORT_ID_LEN),
+              activeTopic: clampedTopic,
+              topicOrClaim: clampedTopic,
+              category: clampText(ctx.category, MAX_CATEGORY_LEN),
+              ...(ctx.contextSummary
+                ? {
+                    contextSummary: clampText(
+                      ctx.contextSummary,
+                      MAX_CONTEXT_SUMMARY_LEN
+                    ),
+                  }
+                : {}),
+              verifiedCitations: boundVerifiedCitations(ctx.verifiedCitations),
+              messages: boundUiMessagesForRequest(messages),
+              trigger,
+              ...(messageId ? { messageId } : {}),
+            },
+          };
+        },
+      }),
+    []
+  );
+
+  const sessionId = activeSession.id;
+
+  const {
+    messages: uiMessages,
+    setMessages,
+    sendMessage,
+    status,
+    stop,
+    error: streamError,
+    clearError,
+  } = useChat<UIMessage>({
+    id: sessionId,
+    messages: initialMessages,
+    transport,
+    onFinish: ({ message, isAbort, isError }) => {
+      if (isAbort || isError) return;
+      const assistantText = extractMessageText(message).trim();
+      if (!assistantText) return;
+      const assistantId = message.id || `assistant-${Date.now()}`;
+      if (syncedAssistantIdsRef.current.has(assistantId)) return;
+      syncedAssistantIdsRef.current.add(assistantId);
+
+      const sources = extractMessageSources(
+        message,
+        undefined,
+        contextPayloadRef.current.verifiedCitations
+      );
+
+      onAppendMessage(sessionId, {
+        id: assistantId,
+        role: 'assistant',
+        content: assistantText,
+        sources: sources.length > 0 ? sources : undefined,
+        timestamp: new Date().toISOString(),
+      });
+    },
+    onError: (err) => {
+      setLocalError(
+        err.message || 'Unable to generate follow-up response. Please try again.'
+      );
+    },
+  });
+
+  const isLoading = status === 'submitted' || status === 'streaming';
+  const displayedError = localError || streamError?.message || null;
+
+  // Stop any active stream on unmount (e.g., session switch or view unmount)
   useEffect(() => {
-    setIsLoading(false);
-    setChatError(null);
     return () => {
-      abortControllerRef.current?.abort();
-      abortControllerRef.current = null;
+      void stop();
     };
-  }, [activeSession.id]);
+  }, [stop]);
+
+  // Keep UI messages cleared if parent cleared this thread externally (e.g. drawer Reset All)
+  useEffect(() => {
+    if (activeSession.messages.length === 0 && uiMessages.length > 0 && status === 'ready') {
+      syncedAssistantIdsRef.current.clear();
+      setMessages([]);
+    }
+  }, [activeSession.messages.length, uiMessages.length, status, setMessages]);
 
   useEffect(() => {
-    if (messages.length > 0 && messagesEndRef.current?.scrollIntoView) {
+    if (uiMessages.length > 0 && messagesEndRef.current?.scrollIntoView) {
       messagesEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
-  }, [messages.length, isLoading]);
+  }, [uiMessages.length, isLoading]);
 
   const suggestedPrompts = [
     `What exactly is the historical origin of "${activeTopic.slice(0, 45)}${activeTopic.length > 45 ? '...' : ''}"?`,
@@ -82,125 +338,42 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
   ];
 
   const handleSendQuestion = async (questionText?: string) => {
-    const q = (questionText ?? inputQuestion).trim();
-    if (!q || isLoading) return;
+    const q = clampText((questionText ?? inputQuestion).trim(), MAX_CHAT_QUESTION_LEN);
+    if (q.length < 2 || isLoading) return;
 
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    const targetSessionId = activeSession.id;
-    const userMsg: FollowUpChatMessage = {
-      id: `user-${Date.now()}`,
-      role: 'user',
-      content: q,
-      timestamp: new Date().toISOString(),
-    };
-
-    const updatedHistory = [...messages, userMsg];
-    onAppendMessage(targetSessionId, userMsg);
+    setLocalError(null);
+    clearError();
 
     if (!questionText) {
       setInputQuestion('');
     }
-    setIsLoading(true);
-    setChatError(null);
+
+    const userMsg: FollowUpChatMessage = {
+      id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      role: 'user',
+      content: q,
+      timestamp: new Date().toISOString(),
+    };
+    onAppendMessage(sessionId, userMsg);
 
     try {
-      const response = await apiFetch('/api/v1/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          reportId,
-          topicOrClaim: activeTopic,
-          category,
-          question: q,
-          contextSummary,
-          verifiedCitations: verifiedCitations ?? [],
-          history: updatedHistory.slice(-10).map((m) => ({
-            role: m.role,
-            content: m.content,
-          })),
-        }),
-      });
-
-      if (controller.signal.aborted) return;
-
-      if (!response.ok) {
-        const msg = await extractApiError(
-          response,
-          `Chat request failed (${response.status})`
-        );
-        throw new Error(msg);
-      }
-
-      const data: unknown = await response.json();
-      if (controller.signal.aborted) return;
-
-      const payload =
-        typeof data === 'string'
-          ? { answer: data, sources: [] as unknown[] }
-          : (data as { answer?: string; reply?: string; sources?: unknown[] } | null) ?? {};
-
-      const answerText =
-        typeof data === 'string'
-          ? data
-          : String(payload.answer || payload.reply || '');
-      const rawSources = Array.isArray(payload.sources) ? payload.sources : [];
-      const safeSources: FollowUpSourceLink[] = rawSources
-        .map((raw) => {
-          const s = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-          const safeUrl = sanitizeHttpUrl(
-            typeof s.url === 'string' ? s.url : undefined
-          );
-          return {
-            title: String(s.title || '').trim(),
-            url: safeUrl || '',
-            sourceName: String(
-              s.sourceName || s.source_name || 'Verified Source'
-            ).trim(),
-            interpretationNote: String(
-              s.interpretationNote || s.interpretation_note || ''
-            ).trim(),
-          };
-        })
-        .filter((s: FollowUpSourceLink) => Boolean(s.title) && Boolean(s.url));
-
-      const assistantMsg: FollowUpChatMessage = {
-        id: `assistant-${Date.now()}`,
-        role: 'assistant',
-        content: answerText,
-        sources: safeSources.length > 0 ? safeSources : undefined,
-        timestamp: new Date().toISOString(),
-      };
-
-      onAppendMessage(targetSessionId, assistantMsg);
+      await sendMessage({ text: q });
     } catch (err: unknown) {
-      if (
-        controller.signal.aborted ||
-        (err instanceof Error && err.name === 'AbortError') ||
-        (typeof err === 'object' &&
-          err !== null &&
-          'name' in err &&
-          (err as { name?: unknown }).name === 'AbortError')
-      ) {
-        return;
-      }
-      console.error('Follow-up chat error:', err);
       const message =
         err instanceof Error
           ? err.message
           : 'Unable to generate follow-up response. Please try again.';
-      setChatError(message);
-    } finally {
-      if (abortControllerRef.current === controller) {
-        abortControllerRef.current = null;
-      }
-      if (!controller.signal.aborted) {
-        setIsLoading(false);
-      }
+      setLocalError(message);
     }
+  };
+
+  const handleClearThread = () => {
+    void stop();
+    clearError();
+    setLocalError(null);
+    syncedAssistantIdsRef.current.clear();
+    setMessages([]);
+    onClearSession(sessionId);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -256,10 +429,10 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
             <span>History Drawer ({sessionCount})</span>
           </button>
 
-          {messages.length > 0 && (
+          {uiMessages.length > 0 && (
             <button
               type="button"
-              onClick={() => onClearSession(activeSession.id)}
+              onClick={handleClearThread}
               className="px-3 py-1.5 rounded-lg bg-stone-950 hover:bg-stone-800 text-stone-400 hover:text-stone-200 border border-stone-800 text-xs font-mono flex items-center gap-1.5 transition-colors cursor-pointer"
               title="Clear current thread messages"
             >
@@ -291,64 +464,97 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
 
       {/* Conversation Thread Area */}
       <div className="p-5 space-y-5 max-h-[540px] overflow-y-auto bg-stone-950/30">
-        {messages.length === 0 && !isLoading ? (
+        {uiMessages.length === 0 && !isLoading ? (
           <div className="py-6 text-center space-y-2 text-stone-400">
             <Sparkles className="w-6 h-6 text-amber-400/80 mx-auto" />
             <p className="text-sm font-sans text-stone-300">
               Ask any specific or personalized question about this inquiry below.
             </p>
             <p className="text-xs text-stone-500 max-w-xl mx-auto">
-              Every turn uses your active investigation context and conversation history, and all threads persist across sessions in the History Drawer.
+              Every turn streams directly from server-verified investigation context and conversation history, and all threads persist across sessions in the History Drawer.
             </p>
           </div>
         ) : (
-          messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`flex flex-col ${
-                msg.role === 'user' ? 'items-end' : 'items-start'
-              }`}
-            >
-              {msg.role === 'user' ? (
-                <div className="max-w-2xl rounded-xl bg-amber-950/60 border border-amber-700/60 px-4 py-3 text-stone-100 shadow-md">
-                  <div className="flex items-center gap-2 text-[10px] font-mono uppercase tracking-wider text-amber-300 mb-1">
-                    <User className="w-3 h-3" />
-                    <span>Your Follow-Up Question</span>
+          uiMessages.map((msg) => {
+            const textContent = extractMessageText(msg);
+            const sources = extractMessageSources(
+              msg,
+              persistedById.get(msg.id),
+              verifiedCitations
+            );
+
+            return (
+              <div
+                key={msg.id}
+                className={`flex flex-col ${
+                  msg.role === 'user' ? 'items-end' : 'items-start'
+                }`}
+              >
+                {msg.role === 'user' ? (
+                  <div className="max-w-2xl rounded-xl bg-amber-950/60 border border-amber-700/60 px-4 py-3 text-stone-100 shadow-md">
+                    <div className="flex items-center gap-2 text-[10px] font-mono uppercase tracking-wider text-amber-300 mb-1">
+                      <User className="w-3 h-3" />
+                      <span>Your Follow-Up Question</span>
+                    </div>
+                    <p className="text-sm font-sans leading-relaxed whitespace-pre-wrap break-words">
+                      {textContent}
+                    </p>
                   </div>
-                  <p className="text-sm font-sans leading-relaxed whitespace-pre-wrap break-words">
-                    {msg.content}
-                  </p>
-                </div>
-              ) : (
-                <div className="w-full max-w-4xl rounded-xl bg-stone-900 border border-stone-800 p-5 space-y-3 shadow-xl">
-                  <div className="flex items-center justify-between border-b border-stone-800 pb-2">
-                    <span className="text-[11px] font-mono uppercase tracking-wider text-amber-400 font-semibold flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                      Prophecy Engine Assistant
-                    </span>
-                  </div>
-                  <SafeMarkdown
-                    content={msg.content}
-                    className="text-sm sm:text-base text-stone-200 font-sans leading-relaxed"
-                  />
-                  {msg.sources && msg.sources.length > 0 && (
-                    <div className="pt-3 border-t border-stone-800/90 space-y-2">
-                      <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-emerald-400">
-                        <BookOpen className="w-3 h-3" />
-                        <span>Verified Sources</span>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {msg.sources.map((src, idx) => {
-                          const safeHref = sanitizeHttpUrl(src.url);
-                          if (!safeHref) {
+                ) : (
+                  <div className="w-full max-w-4xl rounded-xl bg-stone-900 border border-stone-800 p-5 space-y-3 shadow-xl">
+                    <div className="flex items-center justify-between border-b border-stone-800 pb-2">
+                      <span className="text-[11px] font-mono uppercase tracking-wider text-amber-400 font-semibold flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                        Prophecy Engine Assistant
+                      </span>
+                    </div>
+                    <SafeMarkdown
+                      content={textContent}
+                      className="text-sm sm:text-base text-stone-200 font-sans leading-relaxed"
+                    />
+                    {sources.length > 0 && (
+                      <div className="pt-3 border-t border-stone-800/90 space-y-2">
+                        <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-emerald-400">
+                          <BookOpen className="w-3 h-3" />
+                          <span>Verified Sources</span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {sources.map((src, idx) => {
+                            const safeHref = sanitizeHttpUrl(src.url);
+                            if (!safeHref) {
+                              return (
+                                <div
+                                  key={`${msg.id}-src-${idx}`}
+                                  className="p-2.5 rounded-lg bg-stone-950/80 border border-stone-800 flex flex-col justify-between gap-1"
+                                >
+                                  <span className="text-xs font-semibold text-stone-100 line-clamp-1">
+                                    {src.title}
+                                  </span>
+                                  <span className="text-[10px] font-mono text-amber-400/90 truncate">
+                                    {src.sourceName}
+                                  </span>
+                                  {src.interpretationNote && (
+                                    <span className="text-[11px] text-stone-400 line-clamp-2 leading-snug">
+                                      {src.interpretationNote}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            }
                             return (
-                              <div
+                              <a
                                 key={`${msg.id}-src-${idx}`}
-                                className="p-2.5 rounded-lg bg-stone-950/80 border border-stone-800 flex flex-col justify-between gap-1"
+                                href={safeHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="p-2.5 rounded-lg bg-stone-950/80 border border-stone-800 hover:border-amber-600/60 transition-colors flex flex-col justify-between gap-1 group"
                               >
-                                <span className="text-xs font-semibold text-stone-100 line-clamp-1">
-                                  {src.title}
-                                </span>
+                                <div className="flex items-start justify-between gap-2">
+                                  <span className="text-xs font-semibold text-stone-100 group-hover:text-amber-300 line-clamp-1">
+                                    {src.title}
+                                  </span>
+                                  <ExternalLink className="w-3 h-3 text-stone-500 group-hover:text-amber-400 shrink-0 mt-0.5" />
+                                </div>
                                 <span className="text-[10px] font-mono text-amber-400/90 truncate">
                                   {src.sourceName}
                                 </span>
@@ -357,58 +563,48 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
                                     {src.interpretationNote}
                                   </span>
                                 )}
-                              </div>
+                              </a>
                             );
-                          }
-                          return (
-                            <a
-                              key={`${msg.id}-src-${idx}`}
-                              href={safeHref}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="p-2.5 rounded-lg bg-stone-950/80 border border-stone-800 hover:border-amber-600/60 transition-colors flex flex-col justify-between gap-1 group"
-                            >
-                              <div className="flex items-start justify-between gap-2">
-                                <span className="text-xs font-semibold text-stone-100 group-hover:text-amber-300 line-clamp-1">
-                                  {src.title}
-                                </span>
-                                <ExternalLink className="w-3 h-3 text-stone-500 group-hover:text-amber-400 shrink-0 mt-0.5" />
-                              </div>
-                              <span className="text-[10px] font-mono text-amber-400/90 truncate">
-                                {src.sourceName}
-                              </span>
-                              {src.interpretationNote && (
-                                <span className="text-[11px] text-stone-400 line-clamp-2 leading-snug">
-                                  {src.interpretationNote}
-                                </span>
-                              )}
-                            </a>
-                          );
-                        })}
+                          })}
+                        </div>
                       </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          ))
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })
         )}
 
         {/* Loading State */}
         {isLoading && (
-          <div className="w-full max-w-3xl rounded-xl bg-stone-900/90 border border-stone-800 p-4 flex items-center gap-3 text-xs font-mono text-amber-400">
-            <RefreshCw className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
-            <span>Synthesizing conversational response from investigation context...</span>
+          <div className="w-full max-w-3xl rounded-xl bg-stone-900/90 border border-stone-800 p-4 flex items-center justify-between gap-3 text-xs font-mono text-amber-400">
+            <div className="flex items-center gap-3">
+              <RefreshCw className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
+              <span>
+                {status === 'streaming'
+                  ? 'Streaming grounded response...'
+                  : 'Synthesizing conversational response from investigation context...'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void stop()}
+              className="px-2.5 py-1 rounded bg-stone-950 hover:bg-stone-800 border border-stone-700 text-stone-200 inline-flex items-center gap-1 cursor-pointer shrink-0"
+            >
+              <Square className="w-3 h-3 text-rose-400" />
+              <span>Stop</span>
+            </button>
           </div>
         )}
 
         {/* Error Banner */}
-        {chatError && (
+        {displayedError && (
           <div
             role="alert"
             className="p-3 rounded-lg bg-rose-950/50 border border-rose-800 text-xs text-rose-200"
           >
-            {chatError}
+            {displayedError}
           </div>
         )}
 
@@ -421,7 +617,10 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
           <input
             type="text"
             value={inputQuestion}
-            onChange={(e) => setInputQuestion(e.target.value)}
+            maxLength={MAX_CHAT_QUESTION_LEN}
+            onChange={(e) =>
+              setInputQuestion(clampText(e.target.value, MAX_CHAT_QUESTION_LEN))
+            }
             onKeyDown={handleKeyDown}
             disabled={isLoading}
             aria-label="Follow-up question"
@@ -442,3 +641,7 @@ export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = ({
     </section>
   );
 };
+
+export const FollowUpChatEngine: React.FC<FollowUpChatEngineProps> = (props) => (
+  <FollowUpChatThread key={props.activeSession.id} {...props} />
+);

@@ -10,6 +10,9 @@ import { SearchClaimBar } from '../components/SearchClaimBar';
 import { SourceContextModal } from '../components/SourceContextModal';
 import { HierarchyGuideModal } from '../components/HierarchyGuideModal';
 import { ErrorBoundary } from '../components/ErrorBoundary';
+import { AuthLoginModal } from '../components/AuthLoginModal';
+import { FourPillarsView } from '../components/FourPillarsView';
+import { CHAT_SESSIONS_STORAGE_KEY, LOCAL_STORAGE_KEY } from '../utils/storageValidation';
 import type {
   ClaimCategory,
   DomainWeights,
@@ -123,7 +126,6 @@ describe('PreferenceWeightSliders', () => {
 
     render(<Harness />);
 
-    // Pre-sync displays "Dossier Evidence Score" unmutated by slider weight (40%, 60%, 80%, 100%)
     const scoreLabels = screen.getAllByText('Dossier Evidence Score');
     expect(scoreLabels).toHaveLength(4);
     expect(scoreLabels[0].parentElement).toHaveTextContent('40%');
@@ -131,13 +133,11 @@ describe('PreferenceWeightSliders', () => {
     expect(scoreLabels[2].parentElement).toHaveTextContent('80%');
     expect(scoreLabels[3].parentElement).toHaveTextContent('100%');
 
-    // Provenance selector defaults to scholarly and changes payload provenance_type
     const provenanceSelect = screen.getByLabelText(/Provenance Type/i) as HTMLSelectElement;
     expect(provenanceSelect.value).toBe('scholarly');
     await user.selectOptions(provenanceSelect, 'primary_source');
     expect(provenanceSelect.value).toBe('primary_source');
 
-    // Sync live NLI scores
     await user.click(screen.getByRole('button', { name: /Sync Live Scores/i }));
     await waitFor(() => {
       expect(screen.getByText(/Live NLI Stance Verification Across 4 Domains/i)).toBeInTheDocument();
@@ -146,14 +146,25 @@ describe('PreferenceWeightSliders', () => {
     const requestBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
     expect(requestBody.provenance_type).toBe('primary_source');
 
-    // Dragging a slider preserves live NLI panel and recalculates composite score locally
     const occultSlider = screen.getByLabelText('Occult History') as HTMLInputElement;
     fireEvent.change(occultSlider, { target: { value: '100' } });
 
     expect(screen.getByText(/Live NLI Stance Verification Across 4 Domains/i)).toBeInTheDocument();
     expect(screen.getAllByText('NLI Domain Score')).toHaveLength(4);
-    // Weighted mean: (20*100 + 60*50 + 80*80 + 100*90) / (100+50+80+90) = 20400/320 = 63.75 -> 64%
     expect(screen.getByText('64%')).toBeInTheDocument();
+  });
+
+  it('supports uncontrolled internal slider state cleanly without breaking when dragged', () => {
+    const pillars = makePillars({ academic: 90, historical: 70, scriptural: 50, esoteric: 30 });
+    render(<PreferenceWeightSliders activeQuery="Uncontrolled slider check" pillars={pillars} />);
+
+    const occultSlider = screen.getByLabelText('Occult History') as HTMLInputElement;
+    const sciSlider = screen.getByLabelText('Scientific Myth') as HTMLInputElement;
+    fireEvent.change(occultSlider, { target: { value: '95' } });
+    fireEvent.change(sciSlider, { target: { value: '15' } });
+
+    expect(occultSlider.value).toBe('95');
+    expect(sciSlider.value).toBe('15');
   });
 
   it('surfaces FastAPI 429 error key when detail is absent', async () => {
@@ -184,6 +195,63 @@ describe('PreferenceWeightSliders', () => {
     await user.click(screen.getByRole('button', { name: /Sync Live Scores/i }));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Rate limit exceeded: 10 per 1 minute');
+  });
+});
+
+describe('FourPillarsView', () => {
+  it('separates verified sources from unverifiedLeads without labeling unverified leads as verified', () => {
+    const verifiedSource: SourceCitation = {
+      id: 'src-ver',
+      pillar: 'academic',
+      tier: 1,
+      tierLabel: 'Tier 1: Peer-Reviewed',
+      title: 'Verified Epigraphic Paper',
+      authorOrSource: 'M. Smith',
+      yearOrEra: '2018',
+      work: 'JNES',
+      primaryExcerpt: 'Stratigraphic confirmation.',
+      surroundingContext: 'Full paragraph context.',
+      stance: 'Supports',
+      onlineSourceUrl: 'https://openalex.org/W1',
+      verificationStatus: 'Verified Retrieved',
+      quoteVerified: true,
+    };
+    const unverifiedLead: SourceCitation = {
+      id: 'src-unv',
+      pillar: 'academic',
+      tier: 2,
+      tierLabel: 'Tier 2: Secondary',
+      title: 'Unverified Model Lead',
+      authorOrSource: 'Unknown',
+      yearOrEra: 'N/A',
+      work: 'Model Memory',
+      primaryExcerpt: 'Unverified assertion.',
+      surroundingContext: 'Context.',
+      stance: 'Provides Context',
+      verificationStatus: 'Unverified Lead',
+      quoteVerified: false,
+    };
+
+    const pillars: FourPillars = {
+      academic: {
+        stanceSummary: 'Academic summary',
+        confidenceScore: 85,
+        evidenceStatus: 'Verified',
+        keyFindings: ['Verified finding'],
+        sources: [verifiedSource],
+        unverifiedLeads: [unverifiedLead],
+      },
+      historical: { stanceSummary: 'H', confidenceScore: 50, evidenceStatus: 'N/A', keyFindings: [], sources: [] },
+      scriptural: { stanceSummary: 'S', confidenceScore: 50, evidenceStatus: 'N/A', keyFindings: [], sources: [] },
+      esoteric: { stanceSummary: 'E', confidenceScore: 50, evidenceStatus: 'N/A', keyFindings: [], sources: [] },
+    };
+
+    render(<FourPillarsView pillars={pillars} onSelectSource={vi.fn()} />);
+
+    expect(screen.getByText('Verified Epigraphic Paper')).toBeInTheDocument();
+    expect(screen.getByText('Verified Retrieved')).toBeInTheDocument();
+    expect(screen.getByText(/Unverified Leads \/ Outside Retrieved Corpus/i)).toBeInTheDocument();
+    expect(screen.getByText('Unverified Model Lead')).toBeInTheDocument();
   });
 });
 
@@ -249,7 +317,7 @@ describe('SearchOptimizationPanel', () => {
           hybridCandidatesFetched: 12,
           bm25SparseWeight: 0.45,
           denseVectorWeight: 0.55,
-          crossEncoderModel: 'Token-Overlap Heuristic',
+          crossEncoderModel: 'NumPy TF-IDF + BM25 Hybrid',
           noiseDiscardPercentage: 75,
           survivingPrecisionChunks: 3,
           contextWindowRadiusParagraphs: 2,
@@ -364,7 +432,6 @@ describe('SearchClaimBar', () => {
     await user.type(combobox, 'al');
     expect(crossVerifyBtn).toBeEnabled();
 
-    // Combobox listbox should be open for "baal"
     const listbox = screen.getByRole('listbox');
     const options = within(listbox).getAllByRole('option');
     expect(options.length).toBeGreaterThan(0);
@@ -376,7 +443,6 @@ describe('SearchClaimBar', () => {
     await user.keyboard('{Enter}');
     expect(onSearch).toHaveBeenCalledTimes(1);
 
-    // Reopen via focus and verify Escape closes dropdown
     combobox.blur();
     await user.click(combobox);
     expect(screen.getByRole('listbox')).toBeInTheDocument();
@@ -385,7 +451,8 @@ describe('SearchClaimBar', () => {
   });
 });
 
-describe('SourceContextModal & HierarchyGuideModal', () => {
+describe('SourceContextModal, HierarchyGuideModal & AuthLoginModal', () => {
+  const originalFetch = globalThis.fetch;
   const sampleSource: SourceCitation = {
     id: 'src-1',
     pillar: 'historical',
@@ -400,6 +467,10 @@ describe('SourceContextModal & HierarchyGuideModal', () => {
     stance: 'Provides Context',
     onlineSourceUrl: 'javascript:alert(1)',
   };
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
 
   it('SourceContextModal dismisses via close button, Escape, and backdrop click and sanitizes URLs', async () => {
     const user = userEvent.setup();
@@ -470,12 +541,86 @@ describe('SourceContextModal & HierarchyGuideModal', () => {
     fireEvent.click(dialog, { clientX: 10, clientY: 10 });
     expect(onClose).toHaveBeenCalledTimes(3);
   });
+
+  it('AuthLoginModal authenticates via POST /api/v1/auth/login and surfaces 401 errors', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const onAuthenticated = vi.fn();
+
+    globalThis.fetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'Invalid API authentication token.' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ authenticated: true, authRequired: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+
+    render(
+      <AuthLoginModal
+        isOpen={true}
+        onClose={onClose}
+        onAuthenticated={onAuthenticated}
+      />
+    );
+
+    const input = screen.getByLabelText(/API Access Token/i);
+    await user.type(input, 'wrong-secret');
+    await user.click(screen.getByRole('button', { name: /Sign In/i }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Invalid API authentication token.'
+    );
+    expect(onAuthenticated).not.toHaveBeenCalled();
+
+    await user.clear(input);
+    await user.type(input, 'valid-secret');
+    await user.click(screen.getByRole('button', { name: /Sign In/i }));
+
+    await waitFor(() => {
+      expect(onAuthenticated).toHaveBeenCalledWith({
+        authenticated: true,
+        authRequired: true,
+        misconfigured: false,
+      });
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('ErrorBoundary', () => {
-  it('catches rendering errors and recovers when Try Again is clicked', async () => {
+  const originalLocation = window.location;
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: originalLocation,
+    });
+    localStorage.clear();
+  });
+
+  it('catches rendering errors, recovers on Try Again, and clears workspace storage on Reset Workspace Data & Reload', async () => {
     const user = userEvent.setup();
     vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const reloadMock = vi.fn();
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, reload: reloadMock },
+    });
+
+    localStorage.setItem(LOCAL_STORAGE_KEY, 'corrupt-payload');
+    localStorage.setItem(CHAT_SESSIONS_STORAGE_KEY, 'corrupt-sessions');
 
     let shouldThrow = true;
     const FlakyChild: React.FC = () => {
@@ -495,6 +640,15 @@ describe('ErrorBoundary', () => {
     expect(screen.getByText('Synthetic component crash')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Reload App/i })).toBeInTheDocument();
 
+    const resetBtn = screen.getByRole('button', {
+      name: /Reset Workspace Data & Reload/i,
+    });
+    await user.click(resetBtn);
+    expect(localStorage.getItem(LOCAL_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(CHAT_SESSIONS_STORAGE_KEY)).toBeNull();
+    expect(reloadMock).toHaveBeenCalledTimes(1);
+
+    // Try Again recovery
     shouldThrow = false;
     await user.click(screen.getByRole('button', { name: /Try Again/i }));
     expect(screen.getByText('Recovered Panel Content')).toBeInTheDocument();

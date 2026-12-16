@@ -1,10 +1,17 @@
 import React from 'react';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { isSafeHttpUrl, sanitizeHttpUrl } from '../utils/sanitizeUrl';
 import { SafeMarkdown } from '../components/SafeMarkdown';
-import { matchCuratedDossier, normalizeSlug } from '../utils/matchCuratedDossier';
+import { matchCuratedDossier, normalizeSlug, tokenizeNormalized } from '../utils/matchCuratedDossier';
 import { CURATED_DOSSIERS } from '../data/curatedDossiers';
+import {
+  CHAT_SESSIONS_STORAGE_KEY,
+  LOCAL_STORAGE_KEY,
+  loadSavedChatSessions,
+  loadSavedHistory,
+  resetWorkspaceStorage,
+} from '../utils/storageValidation';
 
 describe('sanitizeHttpUrl & isSafeHttpUrl', () => {
   it('accepts valid http and https URLs and trims surrounding whitespace', () => {
@@ -91,9 +98,34 @@ describe('SafeMarkdown', () => {
     expect(screen.getByText('Malicious Script')).toBeInTheDocument();
     expect(screen.getByText('Data Payload')).toBeInTheDocument();
   });
+
+  it('does NOT italicize linguistic proto-forms (*baʿl, *ʾil, *k-t-b)', () => {
+    const md = 'Proto-Semitic *baʿl and *ʾil derive from root *k-t-b in comparative philology.';
+    const { container } = render(React.createElement(SafeMarkdown, { content: md }));
+
+    expect(container.querySelector('em')).toBeNull();
+    expect(container.textContent).toContain('*baʿl');
+    expect(container.textContent).toContain('*ʾil');
+    expect(container.textContent).toContain('*k-t-b');
+  });
+
+  it('handles malicious backtracking link payloads in linear time (< 50ms)', () => {
+    const evilShort = '[a]((((((((((((((((((((';
+    const evilLong = `[a](${'('.repeat(10000)}`;
+
+    const start = performance.now();
+    const { container: c1 } = render(React.createElement(SafeMarkdown, { content: evilShort }));
+    const { container: c2 } = render(React.createElement(SafeMarkdown, { content: evilLong }));
+    const elapsed = performance.now() - start;
+
+    expect(elapsed).toBeLessThan(50);
+    expect(c1.querySelector('a')).toBeNull();
+    expect(c2.querySelector('a')).toBeNull();
+    expect(c1.textContent).toContain(evilShort);
+  });
 });
 
-describe('matchCuratedDossier', () => {
+describe('matchCuratedDossier & Unicode normalization', () => {
   it('matches by exact slug or exact query string', () => {
     expect(normalizeSlug('John Dee & Edward Kelley!')).toBe('john-dee-edward-kelley');
 
@@ -102,6 +134,16 @@ describe('matchCuratedDossier', () => {
 
     const byQuery = matchCuratedDossier(CURATED_DOSSIERS[0].query, CURATED_DOSSIERS);
     expect(byQuery?.id).toBe(CURATED_DOSSIERS[0].id);
+  });
+
+  it('preserves non-ASCII Unicode scripts (Arabic, Hebrew, Greek) without collapsing to empty strings', () => {
+    expect(normalizeSlug('الجن')).toBe('الجن');
+    expect(normalizeSlug('בַּעַל')).toBe('בעל');
+    expect(normalizeSlug('Διόνυσος')).toBe('διόνυσος');
+
+    expect(tokenizeNormalized('الجن وسليمان').has('الجن')).toBe(true);
+    expect(tokenizeNormalized('בַּעַל זְבוּב').has('בעל')).toBe(true);
+    expect(tokenizeNormalized('Διόνυσος').has('διόνυσος')).toBe(true);
   });
 
   it('matches high-overlap claims via Jaccard similarity and rejects unrelated claims', () => {
@@ -117,5 +159,70 @@ describe('matchCuratedDossier', () => {
     );
     expect(unrelated).toBeUndefined();
     expect(matchCuratedDossier('   ', CURATED_DOSSIERS)).toBeUndefined();
+  });
+});
+
+describe('storageValidation', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+  });
+
+  it('recovers cleanly from malformed JSON and corrupted array elements, and resets workspace keys', () => {
+    // 1. Corrupt JSON string
+    localStorage.setItem(LOCAL_STORAGE_KEY, '{bad');
+    localStorage.setItem(CHAT_SESSIONS_STORAGE_KEY, '{not-json');
+    expect(loadSavedHistory()).toEqual([]);
+    expect(loadSavedChatSessions()).toEqual([]);
+    expect(localStorage.getItem(LOCAL_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(CHAT_SESSIONS_STORAGE_KEY)).toBeNull();
+
+    // 2. Array containing malformed entries alongside valid entries
+    const validReport = CURATED_DOSSIERS[0];
+    localStorage.setItem(
+      LOCAL_STORAGE_KEY,
+      JSON.stringify([{ broken: true }, validReport, { id: 'bad-id', pillars: null }])
+    );
+    const loadedReports = loadSavedHistory();
+    expect(loadedReports).toHaveLength(1);
+    expect(loadedReports[0].id).toBe(validReport.id);
+    // Cleaned localStorage no longer contains corrupt entries
+    expect(JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEY) || '[]')).toHaveLength(1);
+
+    const validSession = {
+      id: 'sess-valid',
+      reportId: validReport.id,
+      title: 'Valid Thread',
+      topic: validReport.query,
+      category: validReport.category,
+      createdAt: '2026-12-17T00:00:00Z',
+      updatedAt: '2026-12-17T00:00:00Z',
+      messages: [
+        {
+          id: 'm1',
+          role: 'user',
+          content: 'Verify Ugaritic roots',
+          timestamp: '2026-12-17T00:00:00Z',
+        },
+      ],
+    };
+    localStorage.setItem(
+      CHAT_SESSIONS_STORAGE_KEY,
+      JSON.stringify([
+        { id: 'bad-session', messages: 'not-an-array' },
+        validSession,
+      ])
+    );
+    const loadedSessions = loadSavedChatSessions();
+    expect(loadedSessions).toHaveLength(1);
+    expect(loadedSessions[0].id).toBe('sess-valid');
+
+    // 3. resetWorkspaceStorage clears both keys
+    resetWorkspaceStorage();
+    expect(localStorage.getItem(LOCAL_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(CHAT_SESSIONS_STORAGE_KEY)).toBeNull();
   });
 });

@@ -11,30 +11,47 @@ if str(ROOT_DIR) not in sys.path:
 
 from fastapi_service import config as config_mod
 from fastapi_service import rag as rag_mod
+from fastapi_service import storage as storage_mod
 from fastapi_service.citation_registry import clear_citation_registry
-from fastapi_service.http_retry import clear_domain_cache
+from fastapi_service.http_retry import clear_domain_cache, close_all_sessions
 from fastapi_service.main import app
 from fastapi_service.rate_limit import limiter
 
 
 @pytest.fixture(autouse=True)
-def reset_runtime_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Ensure deterministic offline test isolation across caches, auth, and rate limits."""
+def reset_runtime_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Iterator[None]:
+    """Ensure deterministic offline test isolation with an isolated temporary SQLite DB."""
+    db_file = tmp_path / "prophecy_test.db"
+
+    monkeypatch.setenv("PROPHECY_DB_PATH", str(db_file))
+    monkeypatch.setenv("APP_ENV", "development")
     monkeypatch.setenv("API_AUTH_TOKEN", "")
     monkeypatch.setenv("REQUIRE_AUTH", "false")
+    monkeypatch.setenv("TRUSTED_PROXIES", "")
     monkeypatch.setenv("TRUSTED_PROXY_IPS", "127.0.0.1,::1")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("COOKIE_SECURE", "")
+    monkeypatch.setenv("SESSION_TTL_SECONDS", "86400")
     monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.setenv("SERPAPI_API_KEY", "")
 
+    monkeypatch.setattr(config_mod.settings, "prophecy_db_path", str(db_file), raising=False)
+    monkeypatch.setattr(config_mod.settings, "app_env", "development", raising=False)
     monkeypatch.setattr(config_mod.settings, "api_auth_token", "", raising=False)
     monkeypatch.setattr(config_mod.settings, "require_auth", False, raising=False)
+    monkeypatch.setattr(config_mod.settings, "trusted_proxies", "", raising=False)
     monkeypatch.setattr(
         config_mod.settings, "trusted_proxy_ips", "127.0.0.1,::1", raising=False
     )
+    monkeypatch.setattr(config_mod.settings, "rate_limit_enabled", True, raising=False)
+    monkeypatch.setattr(config_mod.settings, "cookie_secure", "", raising=False)
     monkeypatch.setattr(config_mod.settings, "gemini_api_key", "", raising=False)
     monkeypatch.setattr(config_mod.settings, "serpapi_api_key", "", raising=False)
     config_mod._CLIENT_CACHE.clear()
 
+    storage_mod.close_all_db_connections()
     clear_domain_cache()
     clear_citation_registry()
     if getattr(limiter, "_storage", None) is not None and hasattr(
@@ -57,6 +74,8 @@ def reset_runtime_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         limiter._storage.reset()
     if callable(reset_ce):
         reset_ce()
+    close_all_sessions()
+    storage_mod.close_all_db_connections()
 
 
 @pytest.fixture()

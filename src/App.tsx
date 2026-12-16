@@ -21,15 +21,15 @@ import { EtymologyPanel } from './components/EtymologyPanel';
 import { RigorAndCounterarguments } from './components/RigorAndCounterarguments';
 import { SourceContextModal } from './components/SourceContextModal';
 import { HierarchyGuideModal } from './components/HierarchyGuideModal';
-import { FollowUpChatEngine } from './components/FollowUpChatEngine';
+import { AuthLoginModal } from './components/AuthLoginModal';
 import { ChatHistoryDrawer } from './components/ChatHistoryDrawer';
 import { SearchOptimizationPanel } from './components/SearchOptimizationPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import type { LinguisticCacheEntry } from './components/LinguisticRootsPanel';
 import {
+  AuthSessionStatus,
   ChatSession,
   ClaimCategory,
-  DomainWeights,
   FastSearchResponse,
   FollowUpChatMessage,
   ProphecyReport,
@@ -38,8 +38,27 @@ import {
 } from './types/prophecy';
 import { generateMarkdownReport, downloadFile } from './utils/exportDossier';
 import { matchCuratedDossier, normalizeSlug } from './utils/matchCuratedDossier';
-import { apiFetch, extractApiError } from './utils/apiClient';
+import {
+  apiFetch,
+  extractApiError,
+  getAuthSession,
+  logoutSession,
+  onAuthRequired,
+} from './utils/apiClient';
 import { sanitizeHttpUrl } from './utils/sanitizeUrl';
+import {
+  CHAT_SESSIONS_STORAGE_KEY,
+  LOCAL_STORAGE_KEY,
+  loadSavedChatSessions,
+  loadSavedHistory,
+} from './utils/storageValidation';
+import {
+  clampText,
+  MAX_CATEGORY_LEN,
+  MAX_CHAT_SESSIONS,
+  MAX_QUERY_LEN,
+  MAX_SAVED_HISTORY_ITEMS,
+} from './utils/validationLimits';
 
 const ManuscriptMapLocator = React.lazy(() =>
   import('./components/ManuscriptMapLocator').then((m) => ({
@@ -59,15 +78,11 @@ const FastSearchResultsView = React.lazy(() =>
   }))
 );
 
-const LOCAL_STORAGE_KEY = 'prophecy_engine_history_v1';
-const CHAT_SESSIONS_STORAGE_KEY = 'prophecy_engine_chat_sessions_v1';
-
-const DEFAULT_WEIGHTS: DomainWeights = {
-  occult_history: 80,
-  scriptural_concept: 75,
-  ancient_archaeology: 90,
-  scientific_myth: 85,
-};
+const FollowUpChatEngine = React.lazy(() =>
+  import('./components/FollowUpChatEngine').then((m) => ({
+    default: m.FollowUpChatEngine,
+  }))
+);
 
 function makeInitialSession(
   topic: string,
@@ -146,47 +161,6 @@ function extractSearchCitations(searchResult: FastSearchResponse): VerifiedChatC
   return [...webCitations, ...recCitations];
 }
 
-function extractVerifiedCitations(
-  report: ProphecyReport | null,
-  searchResult: FastSearchResponse | null,
-  activeView: 'verify' | 'search' | 'linguistic'
-): VerifiedChatCitation[] {
-  if (activeView === 'search' && searchResult) {
-    return extractSearchCitations(searchResult);
-  }
-  return extractReportCitations(report);
-}
-
-function readSavedHistory(): ProphecyReport[] {
-  try {
-    const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
-    if (saved) {
-      const parsed: unknown = JSON.parse(saved);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed as ProphecyReport[];
-      }
-    }
-  } catch {
-    /* ignore malformed storage */
-  }
-  return [];
-}
-
-function readSavedChatSessions(): ChatSession[] {
-  try {
-    const saved = localStorage.getItem(CHAT_SESSIONS_STORAGE_KEY);
-    if (saved) {
-      const parsed: unknown = JSON.parse(saved);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed as ChatSession[];
-      }
-    }
-  } catch {
-    /* ignore malformed storage */
-  }
-  return [];
-}
-
 const LazyPanelFallback: React.FC<{ label: string }> = ({ label }) => (
   <div className="rounded-xl border border-stone-800 bg-stone-900/70 p-6 flex items-center justify-center gap-3 text-xs font-mono text-amber-400">
     <RefreshCw className="w-4 h-4 animate-spin" />
@@ -203,13 +177,14 @@ export default function App() {
   const searchAbortRef = useRef<AbortController | null>(null);
 
   const [historyReports, setHistoryReports] = useState<ProphecyReport[]>(() =>
-    readSavedHistory()
+    loadSavedHistory()
   );
   const [currentReport, setCurrentReport] = useState<ProphecyReport | null>(
-    () => readSavedHistory()[0] ?? null
+    () => loadSavedHistory()[0] ?? null
   );
   const [searchResult, setSearchResult] = useState<FastSearchResponse | null>(null);
   const [activeView, setActiveView] = useState<'verify' | 'search' | 'linguistic'>('verify');
+  const [activeSubject, setActiveSubject] = useState<'report' | 'briefing'>('report');
   const [isLoadingSearch, setIsLoadingSearch] = useState<boolean>(false);
   const [isLoadingVerify, setIsLoadingVerify] = useState<boolean>(false);
   const [loadingStage, setLoadingStage] = useState<string>('');
@@ -220,14 +195,19 @@ export default function App() {
     useState<SourceCitation | null>(null);
   const [isHierarchyGuideOpen, setIsHierarchyGuideOpen] = useState<boolean>(false);
 
-  // Domain weighting sliders state
-  const [domainWeights, setDomainWeights] = useState<DomainWeights>(DEFAULT_WEIGHTS);
+  // Cookie session authentication status & modal state
+  const [authStatus, setAuthStatus] = useState<AuthSessionStatus>({
+    authenticated: false,
+    authRequired: false,
+  });
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
+  const [authPromptReason, setAuthPromptReason] = useState<string | null>(null);
 
-  // Multi-session chat drawer state (persisted in localStorage)
+  // Multi-session chat drawer state (validated and persisted in localStorage)
   const [chatSessions, setChatSessions] = useState<ChatSession[]>(() => {
-    const saved = readSavedChatSessions();
+    const saved = loadSavedChatSessions();
     if (saved.length > 0) return saved;
-    const savedHistory = readSavedHistory();
+    const savedHistory = loadSavedHistory();
     if (savedHistory[0]) {
       return [
         makeInitialSession(
@@ -245,6 +225,34 @@ export default function App() {
     () => chatSessions[0]?.id || ''
   );
   const [isChatDrawerOpen, setIsChatDrawerOpen] = useState<boolean>(false);
+
+  // Check cookie session status on mount and subscribe to 401 auth prompts
+  useEffect(() => {
+    let active = true;
+    void getAuthSession().then((status) => {
+      if (active) {
+        setAuthStatus(status);
+      }
+    });
+
+    const unsubscribe = onAuthRequired((detail) => {
+      if (!active) return;
+      setAuthPromptReason(
+        detail || 'Authentication is required to run protected verification endpoints.'
+      );
+      setIsAuthModalOpen(true);
+      void getAuthSession().then((status) => {
+        if (active) {
+          setAuthStatus(status);
+        }
+      });
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
 
   // Dynamically load curated dossiers on mount so heavy static data is code-split
   useEffect(() => {
@@ -294,7 +302,7 @@ export default function App() {
     try {
       localStorage.setItem(
         CHAT_SESSIONS_STORAGE_KEY,
-        JSON.stringify(chatSessions.slice(0, 30))
+        JSON.stringify(chatSessions.slice(0, MAX_CHAT_SESSIONS))
       );
     } catch (e) {
       console.error('Failed to persist chat sessions:', e);
@@ -306,7 +314,7 @@ export default function App() {
       const filtered = prev.filter(
         (r) => r.query.toLowerCase() !== report.query.toLowerCase()
       );
-      const updated = [report, ...filtered].slice(0, 15);
+      const updated = [report, ...filtered].slice(0, MAX_SAVED_HISTORY_ITEMS);
       try {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(updated));
       } catch (e) {
@@ -316,31 +324,39 @@ export default function App() {
     });
   };
 
-  // Multi-session chat handlers (keyed by activeReportId)
+  // Keep search briefing context active when switching between Search Briefing and Linguistic Roots
+  const usingBriefing =
+    activeView === 'search' || (activeView === 'linguistic' && activeSubject === 'briefing');
+  const effectiveSubject: 'report' | 'briefing' =
+    usingBriefing && searchResult ? 'briefing' : 'report';
+
   const activeReportId =
-    activeView === 'search' && searchResult
-      ? `search-${normalizeSlug(searchResult.query)}`
+    effectiveSubject === 'briefing' && searchResult
+      ? searchResult.reportId || `search-${normalizeSlug(searchResult.query)}`
       : currentReport?.id ||
-        (searchResult ? `search-${normalizeSlug(searchResult.query)}` : 'default-session');
+        (searchResult
+          ? searchResult.reportId || `search-${normalizeSlug(searchResult.query)}`
+          : 'default-session');
 
   const activeTopic =
-    activeView === 'search' && searchResult
+    effectiveSubject === 'briefing' && searchResult
       ? searchResult.query
       : currentReport?.query || searchResult?.query || 'General Historical Inquiry';
 
   const activeCategory: ClaimCategory =
-    activeView === 'verify' && currentReport ? currentReport.category : selectedCategory;
+    effectiveSubject === 'report' && currentReport
+      ? currentReport.category
+      : selectedCategory;
 
   const activeContextSummary =
-    activeView === 'search' && searchResult
+    effectiveSubject === 'briefing' && searchResult
       ? searchResult.summary
       : currentReport?.verdict.executiveSummary || searchResult?.summary;
 
-  const activeVerifiedCitations = extractVerifiedCitations(
-    currentReport,
-    searchResult,
-    activeView
-  );
+  const activeVerifiedCitations =
+    effectiveSubject === 'briefing' && searchResult
+      ? extractSearchCitations(searchResult)
+      : extractReportCitations(currentReport);
 
   const activeSession =
     chatSessions.find((s) => s.id === activeSessionId) ||
@@ -402,7 +418,7 @@ export default function App() {
       contextSummary,
       verifiedCitations
     );
-    setChatSessions((prev) => [created, ...prev].slice(0, 30));
+    setChatSessions((prev) => [created, ...prev].slice(0, MAX_CHAT_SESSIONS));
     setActiveSessionId(created.id);
   };
 
@@ -441,7 +457,7 @@ export default function App() {
       activeContextSummary,
       activeVerifiedCitations
     );
-    setChatSessions((prev) => [created, ...prev].slice(0, 30));
+    setChatSessions((prev) => [created, ...prev].slice(0, MAX_CHAT_SESSIONS));
     setActiveSessionId(created.id);
     setIsChatDrawerOpen(false);
   };
@@ -489,8 +505,26 @@ export default function App() {
     setActiveSessionId(fresh.id);
   };
 
+  const handleLogout = async () => {
+    try {
+      await logoutSession();
+      setAuthStatus((prev) => ({
+        authenticated: false,
+        authRequired: prev.authRequired,
+        misconfigured: prev.misconfigured,
+      }));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to sign out.';
+      setError(message);
+    }
+  };
+
   // 1. "Search" button action: Fast Gemini Knowledge Briefing & recommended sources
   const handleSearch = async (query: string, category: ClaimCategory) => {
+    const clampedQuery = clampText(query.trim(), MAX_QUERY_LEN);
+    const clampedCategory = clampText(category, MAX_CATEGORY_LEN) as ClaimCategory;
+    if (clampedQuery.length < 2) return;
+
     searchAbortRef.current?.abort();
     const controller = new AbortController();
     searchAbortRef.current = controller;
@@ -503,7 +537,7 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({ query, category }),
+        body: JSON.stringify({ query: clampedQuery, category: clampedCategory }),
       });
 
       if (!response.ok) {
@@ -521,6 +555,7 @@ export default function App() {
 
       if (controller.signal.aborted) return;
       setSearchResult(data.searchResult);
+      setActiveSubject('briefing');
       setActiveView('search');
     } catch (err: unknown) {
       if (
@@ -547,6 +582,10 @@ export default function App() {
 
   // 2. "Cross-Verify" button action: 4-Pillar Epistemic Evaluation + Real SSE Streaming
   const handleCrossVerify = async (claim: string, category: ClaimCategory) => {
+    const clampedClaim = clampText(claim.trim(), MAX_QUERY_LEN);
+    const clampedCategory = clampText(category, MAX_CATEGORY_LEN) as ClaimCategory;
+    if (clampedClaim.length < 3) return;
+
     evaluateAbortRef.current?.abort();
     const controller = new AbortController();
     evaluateAbortRef.current = controller;
@@ -561,7 +600,7 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({ claim, category }),
+        body: JSON.stringify({ claim: clampedClaim, category: clampedCategory }),
       });
 
       if (!response.ok) {
@@ -653,6 +692,7 @@ export default function App() {
       setCurrentReport(resolvedReport);
       saveToHistory(resolvedReport);
       setFallbackNotice(null);
+      setActiveSubject('report');
       setActiveView('verify');
     } catch (err: unknown) {
       if (
@@ -678,13 +718,14 @@ export default function App() {
         }
       }
 
-      const matched = matchCuratedDossier(claim, dossiers, 0.75);
+      const matched = matchCuratedDossier(clampedClaim, dossiers, 0.75);
       if (matched) {
         setCurrentReport(matched);
         saveToHistory(matched);
         setFallbackNotice(
           `Live verification unavailable (${errMessage}). Showing cached curated archive dossier for "${matched.query}" instead of fresh retrieval.`
         );
+        setActiveSubject('report');
         setActiveView('verify');
       } else {
         setError(
@@ -712,6 +753,15 @@ export default function App() {
 
   const handlePrint = () => {
     window.print();
+  };
+
+  const selectWorkspaceTab = (tabKey: 'verify' | 'search' | 'linguistic') => {
+    if (tabKey === 'verify') {
+      setActiveSubject('report');
+    } else if (tabKey === 'search') {
+      setActiveSubject('briefing');
+    }
+    setActiveView(tabKey);
   };
 
   const availableTabs: {
@@ -763,7 +813,7 @@ export default function App() {
       e.key === 'ArrowRight'
         ? (idx + 1) % availableTabs.length
         : (idx - 1 + availableTabs.length) % availableTabs.length;
-    setActiveView(availableTabs[nextIdx].key);
+    selectWorkspaceTab(availableTabs[nextIdx].key);
     viewTabRefs.current[nextIdx]?.focus();
   };
 
@@ -777,6 +827,26 @@ export default function App() {
     activeSession.verifiedCitations ??
     (activeSession.reportId === activeReportId ? activeVerifiedCitations : []);
 
+  const chatPanel = (
+    <ErrorBoundary fallbackTitle="Failed to render follow-up chat engine">
+      <Suspense fallback={<LazyPanelFallback label="Loading follow-up chat engine..." />}>
+        <FollowUpChatEngine
+          reportId={boundChatReportId}
+          activeTopic={boundChatTopic}
+          category={boundChatCategory}
+          contextSummary={boundChatContextSummary}
+          verifiedCitations={boundChatVerifiedCitations}
+          activeSession={activeSession}
+          sessionCount={chatSessions.length}
+          onAppendMessage={handleAppendChatMessage}
+          onNewSession={handleNewChatSession}
+          onClearSession={handleClearChatSession}
+          onOpenDrawer={() => setIsChatDrawerOpen(true)}
+        />
+      </Suspense>
+    </ErrorBoundary>
+  );
+
   return (
     <div className="min-h-screen bg-stone-950 text-stone-100 flex flex-col font-sans selection:bg-amber-900/40 selection:text-amber-200">
       {/* Top Academic Navigation */}
@@ -788,12 +858,16 @@ export default function App() {
         onSelectHistoricalReport={(rep) => {
           setCurrentReport(rep);
           setFallbackNotice(null);
+          setActiveSubject('report');
           setActiveView('verify');
         }}
         currentReport={currentReport}
         chatSessionCount={chatSessions.length}
         isChatDrawerOpen={isChatDrawerOpen}
         onOpenChatDrawer={() => setIsChatDrawerOpen(true)}
+        authStatus={authStatus}
+        onOpenAuthModal={() => setIsAuthModalOpen(true)}
+        onLogout={() => void handleLogout()}
       />
 
       {/* Main Investigative Content Area */}
@@ -833,7 +907,7 @@ export default function App() {
                     id={`${viewTabIdPrefix}-${tab.key}`}
                     aria-selected={isSelected}
                     tabIndex={isSelected ? 0 : -1}
-                    onClick={() => setActiveView(tab.key)}
+                    onClick={() => selectWorkspaceTab(tab.key)}
                     onKeyDown={(e) => handleViewTabKeyDown(e, idx)}
                     className={`prophecy-tab px-4 py-2 rounded-lg text-xs font-semibold uppercase tracking-wider flex items-center gap-2 transition-all whitespace-nowrap cursor-pointer ${
                       isSelected
@@ -964,19 +1038,7 @@ export default function App() {
               </Suspense>
             </ErrorBoundary>
 
-            <FollowUpChatEngine
-              reportId={boundChatReportId}
-              activeTopic={boundChatTopic}
-              category={boundChatCategory}
-              contextSummary={boundChatContextSummary}
-              verifiedCitations={boundChatVerifiedCitations}
-              activeSession={activeSession}
-              sessionCount={chatSessions.length}
-              onAppendMessage={handleAppendChatMessage}
-              onNewSession={handleNewChatSession}
-              onClearSession={handleClearChatSession}
-              onOpenDrawer={() => setIsChatDrawerOpen(true)}
-            />
+            {chatPanel}
           </div>
         )}
 
@@ -1016,12 +1078,12 @@ export default function App() {
               telemetry={currentReport.searchOptimizationTelemetry}
             />
 
-            {/* Domain Weighting Sliders & Live Verify-Myth Sync */}
+            {/* Domain Weighting Sliders & Live Verify-Myth Sync (isolated weight state) */}
             <PreferenceWeightSliders
+              key={currentReport.id}
+              reportId={currentReport.id}
               activeQuery={currentReport.query}
               pillars={currentReport.pillars}
-              weights={domainWeights}
-              onChangeWeights={setDomainWeights}
             />
 
             {/* 4-Pillar Comparison View */}
@@ -1055,19 +1117,7 @@ export default function App() {
             />
 
             {/* Personalized Follow-Up Chat Engine */}
-            <FollowUpChatEngine
-              reportId={boundChatReportId}
-              activeTopic={boundChatTopic}
-              category={boundChatCategory}
-              contextSummary={boundChatContextSummary}
-              verifiedCitations={boundChatVerifiedCitations}
-              activeSession={activeSession}
-              sessionCount={chatSessions.length}
-              onAppendMessage={handleAppendChatMessage}
-              onNewSession={handleNewChatSession}
-              onClearSession={handleClearChatSession}
-              onOpenDrawer={() => setIsChatDrawerOpen(true)}
-            />
+            {chatPanel}
           </div>
         )}
 
@@ -1082,26 +1132,18 @@ export default function App() {
               <Suspense fallback={<LazyPanelFallback label="Loading diachronic philology engine..." />}>
                 <LinguisticRootsPanel
                   activeTopic={activeTopic}
-                  category={selectedCategory}
-                  fallbackEtymology={currentReport?.etymologyAndLinguisticRoots}
+                  category={activeCategory}
+                  fallbackEtymology={
+                    effectiveSubject === 'report'
+                      ? currentReport?.etymologyAndLinguisticRoots
+                      : undefined
+                  }
                   cacheMap={linguisticCacheRef.current}
                 />
               </Suspense>
             </ErrorBoundary>
 
-            <FollowUpChatEngine
-              reportId={boundChatReportId}
-              activeTopic={boundChatTopic}
-              category={boundChatCategory}
-              contextSummary={boundChatContextSummary}
-              verifiedCitations={boundChatVerifiedCitations}
-              activeSession={activeSession}
-              sessionCount={chatSessions.length}
-              onAppendMessage={handleAppendChatMessage}
-              onNewSession={handleNewChatSession}
-              onClearSession={handleClearChatSession}
-              onOpenDrawer={() => setIsChatDrawerOpen(true)}
-            />
+            {chatPanel}
           </div>
         )}
       </main>
@@ -1162,6 +1204,21 @@ export default function App() {
       <HierarchyGuideModal
         isOpen={isHierarchyGuideOpen}
         onClose={() => setIsHierarchyGuideOpen(false)}
+      />
+
+      {/* Cookie Session Auth Modal */}
+      <AuthLoginModal
+        isOpen={isAuthModalOpen}
+        onClose={() => {
+          setIsAuthModalOpen(false);
+          setAuthPromptReason(null);
+        }}
+        onAuthenticated={(status) => {
+          setAuthStatus(status);
+          setAuthPromptReason(null);
+        }}
+        authStatus={authStatus}
+        promptReason={authPromptReason}
       />
     </div>
   );

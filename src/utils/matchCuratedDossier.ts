@@ -1,15 +1,22 @@
-import { ProphecyReport } from '../types/prophecy';
+import type { ProphecyReport } from '../types/prophecy';
+
+const UNICODE_WORD_RE = /[\p{L}\p{N}]+/gu;
+const COMBINING_MARKS_RE = /\p{M}+/gu;
+
+function extractNormalizedTokens(text: string): string[] {
+  const cleaned = (text || '')
+    .normalize('NFKC')
+    .replace(COMBINING_MARKS_RE, '')
+    .toLowerCase();
+  return cleaned.match(UNICODE_WORD_RE) ?? [];
+}
 
 export function normalizeSlug(text: string): string {
-  return (text || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+  return extractNormalizedTokens(text).join('-');
 }
 
 export function tokenizeNormalized(text: string): Set<string> {
-  const matches = (text || '').toLowerCase().match(/[a-z0-9]+/g);
-  return new Set(matches ?? []);
+  return new Set(extractNormalizedTokens(text));
 }
 
 export function jaccardSimilarity(a: Set<string>, b: Set<string>): number {

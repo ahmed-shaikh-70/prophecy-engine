@@ -2,12 +2,23 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Search, ExternalLink, Loader2 } from 'lucide-react';
 import { apiFetch, extractApiError } from '../utils/apiClient';
 import { sanitizeHttpUrl } from '../utils/sanitizeUrl';
+import { clampText, MAX_LEXEME_LEN, MAX_QUERY_LEN } from '../utils/validationLimits';
 
 interface LiveResult {
   title: string;
   snippet: string;
   url: string;
   source: string;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof Error && err.name === 'AbortError') ||
+    (typeof err === 'object' &&
+      err !== null &&
+      'name' in err &&
+      (err as { name?: unknown }).name === 'AbortError')
+  );
 }
 
 export const LiveWebSearch: React.FC = () => {
@@ -22,11 +33,13 @@ export const LiveWebSearch: React.FC = () => {
 
   const locDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const locAbortRef = useRef<AbortController | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     return () => {
       if (locDebounceRef.current) clearTimeout(locDebounceRef.current);
       locAbortRef.current?.abort();
+      searchAbortRef.current?.abort();
     };
   }, []);
 
@@ -39,12 +52,13 @@ export const LiveWebSearch: React.FC = () => {
     }
   }, [engine]);
 
-  const onLocationChange = (v: string) => {
+  const onLocationChange = (rawVal: string) => {
+    const v = clampText(rawVal, MAX_LEXEME_LEN);
     setLocation(v);
     if (locDebounceRef.current) clearTimeout(locDebounceRef.current);
     locAbortRef.current?.abort();
 
-    const trimmed = v.trim();
+    const trimmed = clampText(v.trim(), MAX_LEXEME_LEN);
     if (engine === 'google_scholar' || trimmed.length < 2) {
       setLocOptions([]);
       return;
@@ -74,26 +88,45 @@ export const LiveWebSearch: React.FC = () => {
   };
 
   const runSearch = async () => {
-    const q = query.trim();
-    if (!q || loading) return;
+    const q = clampText(query.trim(), MAX_QUERY_LEN);
+    if (!q) return;
+
+    const loc = clampText(location.trim(), MAX_LEXEME_LEN);
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+
     setLoading(true);
     setError(null);
     try {
       const res = await apiFetch(
-        `/api/v1/search/web?q=${encodeURIComponent(q)}&engine=${engine}&location=${encodeURIComponent(location)}`
+        `/api/v1/search/web?q=${encodeURIComponent(q)}&engine=${engine}&location=${encodeURIComponent(loc)}`,
+        { signal: controller.signal }
       );
+      if (controller.signal.aborted) return;
+
       if (!res.ok) {
         const message = await extractApiError(res, `Search failed (${res.status})`);
         throw new Error(message);
       }
       const data = (await res.json()) as { results: LiveResult[]; queries?: string[] };
+      if (controller.signal.aborted) return;
+
       setResults(data.results);
       setUsedQueries(data.queries || []);
     } catch (e: unknown) {
+      if (controller.signal.aborted || isAbortError(e)) {
+        return;
+      }
       setResults(null);
       setError(e instanceof Error ? e.message : 'Search failed');
     } finally {
-      setLoading(false);
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   };
 
@@ -103,8 +136,13 @@ export const LiveWebSearch: React.FC = () => {
         <Search className="w-4 h-4 text-sky-400" />
         <input
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && runSearch()}
+          maxLength={MAX_QUERY_LEN}
+          onChange={(e) => setQuery(clampText(e.target.value, MAX_QUERY_LEN))}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              void runSearch();
+            }
+          }}
           placeholder="Live web search via SerpApi (press Enter)..."
           aria-label="Live web search query"
           className="flex-1 bg-transparent text-stone-100 placeholder-stone-500 focus:outline-none"
@@ -124,6 +162,7 @@ export const LiveWebSearch: React.FC = () => {
         <input
           list="live-locations"
           value={location}
+          maxLength={MAX_LEXEME_LEN}
           onChange={(e) => onLocationChange(e.target.value)}
           placeholder="Location / region (optional, Google only)"
           aria-label="Search location or region"

@@ -1,13 +1,37 @@
-from fastapi import Request
-from slowapi import Limiter
+import ipaddress
+import logging
+from typing import Any, Callable, Iterable, List, Optional, Tuple
 
-from .config import get_trusted_proxy_ips
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from .config import get_trusted_proxies, is_rate_limit_enabled
+from .storage import clear_rate_limits, rate_limit_hit
+
+logger = logging.getLogger(__name__)
+
+_KNOWN_OTHER_API_PATHS = frozenset(
+    {
+        "/api/v1/verify-myth",
+        "/api/v1/search/web",
+        "/api/v1/search/briefing",
+        "/api/v1/locations",
+        "/api/v1/auth/session",
+        "/api/v1/auth/logout",
+    }
+)
 
 
 def _get_header_ci(request: Request, name: str) -> str:
     headers = getattr(request, "headers", None)
     if headers is None:
         return ""
+    if hasattr(headers, "getlist"):
+        values = headers.getlist(name)
+        if values:
+            return ", ".join(str(v) for v in values if v)
     val = headers.get(name)
     if val is not None:
         return str(val)
@@ -18,24 +42,175 @@ def _get_header_ci(request: Request, name: str) -> str:
     return ""
 
 
+def _parse_ip(candidate: str) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    try:
+        return ipaddress.ip_address(candidate.strip())
+    except ValueError:
+        return None
+
+
+def _matches_trusted_entry(
+    candidate: str,
+    trusted_entries: Iterable[str],
+    *,
+    allow_wildcard: bool,
+) -> bool:
+    cleaned = candidate.strip()
+    if not cleaned:
+        return False
+    ip_obj = _parse_ip(cleaned)
+    for raw_entry in trusted_entries:
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        if entry == "*":
+            if allow_wildcard:
+                return True
+            continue
+        if cleaned == entry:
+            return True
+        if ip_obj is None:
+            continue
+        try:
+            if "/" in entry:
+                net = ipaddress.ip_network(entry, strict=False)
+                if ip_obj.version == net.version and ip_obj in net:
+                    return True
+            else:
+                trusted_ip = ipaddress.ip_address(entry)
+                if ip_obj == trusted_ip:
+                    return True
+        except ValueError:
+            continue
+    return False
+
+
 def get_client_ip(request: Request) -> str:
     """
-    Return the client IP address for rate limiting.
-    Only trusts X-Forwarded-For / X-Real-IP when the immediate peer is in TRUSTED_PROXY_IPS.
+    Determine client IP address for rate limiting.
+    - Returns 'unknown' when request.client or host is None (never defaults to 127.0.0.1).
+    - Only parses X-Forwarded-For / X-Real-IP when immediate peer matches TRUSTED_PROXIES.
+    - Walks X-Forwarded-For RIGHT-TO-LEFT, skipping trusted proxy hops and invalid entries,
+      returning the rightmost untrusted valid IP address.
     """
-    peer = request.client.host if request.client and request.client.host else "127.0.0.1"
-    trusted = get_trusted_proxy_ips()
-    if "*" in trusted or peer in trusted:
+    client = getattr(request, "client", None)
+    raw_host = getattr(client, "host", None) if client is not None else None
+    peer = str(raw_host).strip() if raw_host is not None else ""
+    if not peer:
+        return "unknown"
+
+    trusted = get_trusted_proxies()
+    if trusted and _matches_trusted_entry(peer, trusted, allow_wildcard=True):
         xff = _get_header_ci(request, "x-forwarded-for")
         if xff:
-            for part in xff.split(","):
-                candidate = part.strip()
-                if candidate:
-                    return candidate
+            hops = [part.strip() for part in xff.split(",") if part.strip()]
+            for hop in reversed(hops):
+                ip_obj = _parse_ip(hop)
+                if ip_obj is None:
+                    continue
+                if _matches_trusted_entry(str(ip_obj), trusted, allow_wildcard=False):
+                    continue
+                return str(ip_obj)
+
         x_real_ip = _get_header_ci(request, "x-real-ip").strip()
         if x_real_ip:
-            return x_real_ip
+            ip_obj = _parse_ip(x_real_ip)
+            if ip_obj is not None and not _matches_trusted_entry(
+                str(ip_obj), trusted, allow_wildcard=False
+            ):
+                return str(ip_obj)
+
     return peer
 
 
-limiter = Limiter(key_func=get_client_ip)
+def resolve_rate_limit(path: str) -> Tuple[str, int, int]:
+    """Map an HTTP request path to (bucket_group, limit_per_window, window_seconds)."""
+    norm = "/" + (path or "/").strip("/")
+    if norm == "/api/health":
+        return ("health", 120, 60)
+    if norm == "/api/v1/auth/login":
+        return ("auth_login", 10, 60)
+    if norm in ("/api/v1/evaluate", "/api/v1/evaluate/stream"):
+        return ("evaluate", 5, 60)
+    if norm == "/api/v1/linguistic-roots":
+        return ("linguistic_roots", 15, 60)
+    if norm == "/api/v1/chat":
+        return ("chat", 15, 60)
+    if norm in _KNOWN_OTHER_API_PATHS:
+        return (f"api:{norm}", 30, 60)
+    if norm == "/api" or norm.startswith("/api/"):
+        return ("api_other", 30, 60)
+    return ("spa", 120, 60)
+
+
+class RateLimitMiddleware:
+    """
+    Pure ASGI rate-limiting middleware backed by persistent SQLite storage.
+    Executes OUTSIDE route dependencies (before verify_api_auth) so even 401 floods are throttled,
+    without buffering StreamingResponse SSE payloads.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http" or not is_rate_limit_enabled():
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope)
+        bucket_group, limit, window_seconds = resolve_rate_limit(request.url.path)
+        client_ip = get_client_ip(request)
+        bucket_key = f"{bucket_group}:{client_ip}"
+
+        allowed, remaining, retry_after = rate_limit_hit(
+            bucket_key, limit=limit, window_seconds=window_seconds
+        )
+        if not allowed:
+            msg = f"Rate limit exceeded: {limit} requests per {window_seconds} seconds."
+            resp = JSONResponse(
+                status_code=429,
+                content={"error": msg, "detail": msg},
+                headers={
+                    "Retry-After": str(retry_after),
+                    "X-RateLimit-Limit": str(limit),
+                    "X-RateLimit-Remaining": "0",
+                },
+            )
+            await resp(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message.get("type") == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-RateLimit-Limit"] = str(limit)
+                headers["X-RateLimit-Remaining"] = str(remaining)
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+class _CompatibleLimiterStorage:
+    """Compatible storage shim so existing test fixtures calling limiter._storage.reset() clear SQLite buckets."""
+
+    def reset(self) -> None:
+        clear_rate_limits()
+
+
+class _CompatibleLimiter:
+    """Backward-compatible limiter export for routes importing @limiter.limit(...)."""
+
+    def __init__(self) -> None:
+        self._storage = _CompatibleLimiterStorage()
+
+    def limit(self, _limit_value: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+            return func
+
+        return decorator
+
+    def _inject_headers(self, response: Any, _view_rate_limit: Any = None) -> Any:
+        return response
+
+
+limiter = _CompatibleLimiter()

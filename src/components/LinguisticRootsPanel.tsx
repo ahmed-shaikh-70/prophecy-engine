@@ -18,6 +18,12 @@ import {
 } from '../types/prophecy';
 import { apiFetch, extractApiError } from '../utils/apiClient';
 import { sanitizeHttpUrl } from '../utils/sanitizeUrl';
+import {
+  clampText,
+  MAX_CATEGORY_LEN,
+  MAX_LEXEME_LEN,
+  MAX_QUERY_LEN,
+} from '../utils/validationLimits';
 
 export interface LinguisticCacheEntry {
   source: string;
@@ -81,6 +87,14 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
   const [isAnalyzingLexeme, setIsAnalyzingLexeme] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedJson, setCopiedJson] = useState<boolean>(false);
+  const lexemeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      lexemeAbortRef.current?.abort();
+      lexemeAbortRef.current = null;
+    };
+  }, []);
 
   const seedFromEtymology = (): LinguisticRootItem[] => {
     if (!fallbackEtymology || fallbackEtymology.length === 0) return [];
@@ -98,7 +112,13 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
   };
 
   useEffect(() => {
-    const topicKey = `${activeTopic.trim().toLowerCase()}::${category}`;
+    lexemeAbortRef.current?.abort();
+    lexemeAbortRef.current = null;
+    setIsAnalyzingLexeme(false);
+
+    const clampedTopic = clampText(activeTopic.trim(), MAX_QUERY_LEN);
+    const clampedCategory = clampText(category, MAX_CATEGORY_LEN);
+    const topicKey = `${clampedTopic.toLowerCase()}::${clampedCategory}`;
     const cached = activeCache.get(topicKey);
     if (cached) {
       setRoots(cached.roots);
@@ -119,6 +139,11 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
     }
     setEvidenceSources([]);
 
+    if (clampedTopic.length < 2) {
+      setIsLoading(false);
+      return;
+    }
+
     const controller = new AbortController();
     setIsLoading(true);
     setError(null);
@@ -126,7 +151,7 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
     apiFetch('/api/v1/linguistic-roots', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query: activeTopic, category }),
+      body: JSON.stringify({ query: clampedTopic, category: clampedCategory }),
       signal: controller.signal,
     })
       .then(async (res) => {
@@ -184,8 +209,15 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
 
   const handleAnalyzeLexeme = async (e: React.FormEvent) => {
     e.preventDefault();
-    const lex = customLexeme.trim();
-    if (lex.length < 2 || isAnalyzingLexeme) return;
+    const lex = clampText(customLexeme.trim(), MAX_LEXEME_LEN);
+    const clampedTopic = clampText(activeTopic.trim(), MAX_QUERY_LEN);
+    const clampedCategory = clampText(category, MAX_CATEGORY_LEN);
+    if (lex.length < 2 || clampedTopic.length < 2) return;
+
+    lexemeAbortRef.current?.abort();
+    const controller = new AbortController();
+    lexemeAbortRef.current = controller;
+
     setIsAnalyzingLexeme(true);
     setError(null);
 
@@ -193,8 +225,15 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
       const res = await apiFetch('/api/v1/linguistic-roots', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: activeTopic, lexeme: lex, category }),
+        signal: controller.signal,
+        body: JSON.stringify({
+          query: clampedTopic,
+          lexeme: lex,
+          category: clampedCategory,
+        }),
       });
+      if (controller.signal.aborted) return;
+
       if (!res.ok) {
         const msg = await extractApiError(res, `Failed (${res.status})`);
         throw new Error(msg);
@@ -204,6 +243,8 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
         roots?: LinguisticRootItem[];
         evidenceSources?: unknown;
       };
+      if (controller.signal.aborted) return;
+
       if (Array.isArray(data.roots)) {
         const safeEvidence = sanitizeEvidenceSources(data.evidenceSources);
         setRoots(data.roots);
@@ -212,13 +253,28 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
         setActiveFilter('all');
       }
     } catch (err: unknown) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        (typeof err === 'object' &&
+          err !== null &&
+          'name' in err &&
+          (err as { name?: unknown }).name === 'AbortError')
+      ) {
+        return;
+      }
       const message =
         err instanceof Error
           ? err.message
           : 'Failed to extract custom lexeme root.';
       setError(message);
     } finally {
-      setIsAnalyzingLexeme(false);
+      if (lexemeAbortRef.current === controller) {
+        lexemeAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setIsAnalyzingLexeme(false);
+      }
     }
   };
 
@@ -353,7 +409,8 @@ export const LinguisticRootsPanel: React.FC<LinguisticRootsPanelProps> = ({
               <input
                 type="text"
                 value={customLexeme}
-                onChange={(e) => setCustomLexeme(e.target.value)}
+                maxLength={MAX_LEXEME_LEN}
+                onChange={(e) => setCustomLexeme(clampText(e.target.value, MAX_LEXEME_LEN))}
                 aria-label="Inspect specific ancient term or root"
                 placeholder="Inspect specific ancient term or root..."
                 className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-stone-950 border border-stone-700 focus:border-amber-500 focus:outline-none text-xs text-stone-100 placeholder-stone-500"

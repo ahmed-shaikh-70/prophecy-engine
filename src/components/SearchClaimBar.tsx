@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { ClaimCategory, OccultEntityType, SearchSuggestion } from '../types/prophecy';
 import { OCCULT_SEARCH_SUGGESTIONS } from '../data/searchSuggestions';
+import { clampText, MAX_QUERY_LEN } from '../utils/validationLimits';
 
 interface SearchClaimBarProps {
   onSearch: (query: string, category: ClaimCategory) => void;
@@ -108,7 +109,7 @@ export const SearchClaimBar: React.FC<SearchClaimBarProps> = ({
   }, [isListboxOpen, activeSuggestionIdx]);
 
   const handleRunSearch = () => {
-    const q = inputVal.trim();
+    const q = clampText(inputVal.trim(), MAX_QUERY_LEN);
     if (q.length >= 2 && !isLoadingSearch && !isLoadingVerify) {
       setIsDropdownOpen(false);
       setActiveSuggestionIdx(-1);
@@ -117,7 +118,7 @@ export const SearchClaimBar: React.FC<SearchClaimBarProps> = ({
   };
 
   const handleRunCrossVerify = () => {
-    const q = inputVal.trim();
+    const q = clampText(inputVal.trim(), MAX_QUERY_LEN);
     if (q.length >= 3 && !isLoadingVerify && !isLoadingSearch) {
       setIsDropdownOpen(false);
       setActiveSuggestionIdx(-1);
@@ -126,10 +127,11 @@ export const SearchClaimBar: React.FC<SearchClaimBarProps> = ({
   };
 
   const handleSuggestionClick = (suggestion: SearchSuggestion) => {
-    setInputVal(suggestion.query);
+    const clamped = clampText(suggestion.query, MAX_QUERY_LEN);
+    setInputVal(clamped);
     setIsDropdownOpen(false);
     setActiveSuggestionIdx(-1);
-    onSearch(suggestion.query, suggestion.category);
+    onSearch(clamped, suggestion.category);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -264,6 +266,7 @@ export const SearchClaimBar: React.FC<SearchClaimBarProps> = ({
               ref={textareaRef}
               rows={2}
               value={inputVal}
+              maxLength={MAX_QUERY_LEN}
               role="combobox"
               aria-autocomplete="list"
               aria-expanded={isListboxOpen}
@@ -271,7 +274,7 @@ export const SearchClaimBar: React.FC<SearchClaimBarProps> = ({
               aria-activedescendant={activeDescendantId}
               aria-label="Search claims, myths, figures, or manuscripts"
               onChange={(e) => {
-                setInputVal(e.target.value);
+                setInputVal(clampText(e.target.value, MAX_QUERY_LEN));
                 setIsDropdownOpen(true);
                 setActiveSuggestionIdx(-1);
               }}
@@ -313,7 +316,9 @@ export const SearchClaimBar: React.FC<SearchClaimBarProps> = ({
                 to Search
               </span>
               <span className="text-stone-600">·</span>
-              <span className="text-stone-400">{inputVal.length} chars</span>
+              <span className="text-stone-400">
+                {inputVal.length} / {MAX_QUERY_LEN} chars
+              </span>
               {showShortVerifyHint && (
                 <>
                   <span className="text-stone-600">·</span>

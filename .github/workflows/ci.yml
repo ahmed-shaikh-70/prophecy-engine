@@ -54,5 +54,21 @@ jobs:
       - name: Run Vitest suite
         run: npm test
 
-      - name: Production Vite build
-        run: npm run build
+      - name: Production Vite build & bundle audit
+        run: |
+          npm run build
+          node -e "
+            const fs = require('fs');
+            const path = require('path');
+            const dir = path.join('dist', 'assets');
+            for (const f of fs.readdirSync(dir)) {
+              const p = path.join(dir, f);
+              if (f.endsWith('.js')) {
+                const size = fs.statSync(p).size;
+                if (size >= 500000) throw new Error(f + ' exceeds 500 kB: ' + size);
+                if (fs.readFileSync(p, 'utf8').includes('VITE_API_AUTH_TOKEN')) {
+                  throw new Error(f + ' leaks VITE_API_AUTH_TOKEN');
+                }
+              }
+            }
+          "

@@ -1,31 +1,46 @@
+import asyncio
 import logging
 import math
-import re
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Literal, Optional
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .config import get_genai_client, get_model_chain, with_retry
-from .http_retry import get_cached_domain_result, set_cached_domain_result
+from . import storage
+from .config import get_genai_client, get_model_chain, log_gemini_usage, with_retry
+from .evidence_broker import broker_gather_bounded
+from .grounding import normalize_unicode_text, verify_verbatim_quote
 from .rate_limit import limiter
-from .schemas import NLIStanceBatchResponse, NLIStanceItem
+from .schemas import MAX_QUERY_LEN, NLIStanceBatchResponse, NLIStanceItem
 from .search_adapters import (
+    search_all_adapters_async,
     search_crossref,
     search_google_books,
     search_internet_archive,
     search_openalex,
     search_semantic_scholar,
 )
-from .search_api import live_search
+from .search_api import live_search, live_search_async
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 ENGINE_VERSION = "prophecy-engine-v2.0-nli"
+
+_VERIFY_MYTH_CACHE_TTL_SECONDS = 600
+_NLI_MAX_OUTPUT_TOKENS = 2048
+
+_DEFAULT_LIVE_SEARCH = live_search
+_DEFAULT_S2 = search_semantic_scholar
+_DEFAULT_OA = search_openalex
+_DEFAULT_GB = search_google_books
+_DEFAULT_CR = search_crossref
+_DEFAULT_IA = search_internet_archive
+_DEFAULT_ALL_ADAPTERS_ASYNC = search_all_adapters_async
+_DEFAULT_LIVE_SEARCH_ASYNC = live_search_async
 
 DOMAINS: Dict[str, Dict[str, Any]] = {
     "occult_history": {
@@ -55,7 +70,7 @@ PROVENANCE_FACTOR = {
 class VerifyMythRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    myth_prompt: str = Field(min_length=3, max_length=2000)
+    myth_prompt: str = Field(min_length=3, max_length=MAX_QUERY_LEN)
     provenance_type: Literal[
         "primary_source",
         "scholarly",
@@ -70,7 +85,9 @@ class VerifyMythRequest(BaseModel):
     def validate_myth_prompt(cls, value: str) -> str:
         cleaned = (value or "").strip()
         if len(cleaned) < 3:
-            raise ValueError("myth_prompt must contain at least 3 non-whitespace characters.")
+            raise ValueError(
+                "myth_prompt must contain at least 3 non-whitespace characters."
+            )
         return cleaned
 
     @field_validator("matching_preferences")
@@ -82,7 +99,9 @@ class VerifyMythRequest(BaseModel):
                 or isinstance(val, bool)
                 or not math.isfinite(val)
             ):
-                raise ValueError(f"Preference weight for '{domain_key}' must be a finite number.")
+                raise ValueError(
+                    f"Preference weight for '{domain_key}' must be a finite number."
+                )
             if val < 0.0 or val > 1.0:
                 raise ValueError(
                     f"Preference weight for '{domain_key}' must be between 0.0 and 1.0."
@@ -90,40 +109,72 @@ class VerifyMythRequest(BaseModel):
         return prefs
 
 
-def _norm_ws(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "")).strip().lower()
+def _sanitize_http_url(url: Optional[str]) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+        return raw
+    return ""
 
 
 def _verify_verbatim_quote(quote: str, source_blob: str) -> bool:
-    """Reject any NLI evidence_quote that is not a true verbatim substring of the source text."""
-    norm_quote = _norm_ws(quote)
-    norm_source = _norm_ws(source_blob)
-    if not norm_quote or not norm_source:
-        return False
-    if len(norm_quote) < 8 and norm_quote != norm_source:
-        return False
-    return norm_quote in norm_source
+    """Reject any NLI evidence_quote that is not grounded verbatim in the source text."""
+    return verify_verbatim_quote(quote, source_blob)
 
 
-def _gather(domain: str, myth: str) -> List[dict]:
-    """Collect live web + scholarly + open-access evidence for one domain in parallel (TTL cached)."""
-    cached = get_cached_domain_result(domain, myth)
+def _docs_to_items(docs: List[Any]) -> List[dict]:
+    items: List[dict] = []
+    for d in docs or ():
+        body = (
+            " ".join(d.paragraphs[:4])[:1600]
+            if getattr(d, "paragraphs", None)
+            else (getattr(d, "content", "") or "")[:1600]
+        )
+        meta = getattr(d, "metadata", None) or {}
+        items.append(
+            {
+                "title": str(meta.get("title") or "").strip(),
+                "text": body.strip(),
+                "url": _sanitize_http_url(str(meta.get("url") or "")),
+                "kind": getattr(d, "source", "Scholarly"),
+            }
+        )
+    return items
+
+
+async def _gather_async(domain: str, myth: str) -> List[dict]:
+    """Collect live web + scholarly + open-access evidence for one domain via evidence_broker."""
+    norm_myth = normalize_unicode_text(myth) or myth.strip().lower()
+    cache_ns = f"verify_myth:{domain}"
+    cached = await asyncio.to_thread(storage.cache_get, cache_ns, norm_myth)
     if cached is not None:
         return cached
 
     cfg = DOMAINS[domain]
     query = f"{myth} {cfg['expansion']}"
 
-    def _fetch_web() -> List[dict]:
+    async def _fetch_web_async() -> List[dict]:
         try:
+            if live_search_async is not _DEFAULT_LIVE_SEARCH_ASYNC:
+                res = await live_search_async(q=query)
+            elif live_search is not _DEFAULT_LIVE_SEARCH:
+                res = await asyncio.to_thread(live_search, q=query)
+            else:
+                res = await live_search_async(q=query)
             return [
                 {
                     "title": (r.get("title") or "").strip(),
                     "text": (r.get("snippet") or "").strip(),
-                    "url": (r.get("url") or "").strip(),
+                    "url": _sanitize_http_url(r.get("url")),
                     "kind": "web",
                 }
-                for r in live_search(q=query).get("results", [])[:6]
+                for r in (res or {}).get("results", [])[:6]
+                if isinstance(r, dict)
             ]
         except HTTPException:
             return []
@@ -131,52 +182,78 @@ def _gather(domain: str, myth: str) -> List[dict]:
             logger.debug("live_search failed for domain %s: %s", domain, exc)
             return []
 
-    def _fetch_adapter(adapter_fn, pillar_name: str) -> List[dict]:
-        items: List[dict] = []
-        try:
-            for d in adapter_fn(query, pillar_name):
-                body = (
-                    " ".join(d.paragraphs[:4])[:1600]
-                    if d.paragraphs
-                    else (d.content or "")[:1600]
-                )
-                items.append(
-                    {
-                        "title": str(d.metadata.get("title") or "").strip(),
-                        "text": body.strip(),
-                        "url": str(d.metadata.get("url") or "").strip(),
-                        "kind": d.source,
-                    }
-                )
-        except Exception as exc:
-            logger.debug(
-                "Adapter %s failed for domain %s: %s",
-                getattr(adapter_fn, "__name__", str(adapter_fn)),
-                domain,
-                exc,
-            )
-        return items
+    async def _fetch_scholarly_async() -> List[dict]:
+        adapter_overrides = (
+            search_semantic_scholar is not _DEFAULT_S2
+            or search_openalex is not _DEFAULT_OA
+            or search_google_books is not _DEFAULT_GB
+            or search_crossref is not _DEFAULT_CR
+            or search_internet_archive is not _DEFAULT_IA
+        )
+        if not adapter_overrides:
+            tasks = [
+                ("semantic_scholar", query, "Academic Literature"),
+                ("openalex", query, "Academic Literature"),
+                ("google_books", query, "Books"),
+                ("crossref", query, "Scholarly Articles"),
+                ("internet_archive", query, "Historical Archives"),
+            ]
+            try:
+                docs = await search_all_adapters_async(tasks=tasks)
+                return _docs_to_items(docs)
+            except Exception as exc:
+                logger.debug("Async scholarly adapters failed for %s: %s", domain, exc)
+                return []
 
-    raw_items: List[dict] = []
-    with ThreadPoolExecutor(max_workers=6) as executor:
-        futures = [
-            executor.submit(_fetch_web),
-            executor.submit(_fetch_adapter, search_semantic_scholar, "Academic Literature"),
-            executor.submit(_fetch_adapter, search_openalex, "Academic Literature"),
-            executor.submit(_fetch_adapter, search_google_books, "Books"),
-            executor.submit(_fetch_adapter, search_crossref, "Scholarly Articles"),
-            executor.submit(_fetch_adapter, search_internet_archive, "Historical Archives"),
+        sync_plan = [
+            (search_semantic_scholar, "Academic Literature"),
+            (search_openalex, "Academic Literature"),
+            (search_google_books, "Books"),
+            (search_crossref, "Scholarly Articles"),
+            (search_internet_archive, "Historical Archives"),
         ]
-        for fut in futures:
-            raw_items.extend(fut.result())
+
+        async def _run_sync(fn, pillar_name: str) -> List[dict]:
+            try:
+                docs = await asyncio.to_thread(fn, query, pillar_name)
+                return _docs_to_items(docs)
+            except Exception as exc:
+                logger.debug(
+                    "Adapter %s failed for domain %s: %s",
+                    getattr(fn, "__name__", str(fn)),
+                    domain,
+                    exc,
+                )
+                return []
+
+        batches = await broker_gather_bounded(
+            [_run_sync(fn, pillar) for fn, pillar in sync_plan],
+            max_concurrency=5,
+            return_exceptions=False,
+        )
+        merged: List[dict] = []
+        for batch in batches:
+            merged.extend(batch)
+        return merged
+
+    web_items, schol_items = await broker_gather_bounded(
+        [_fetch_web_async(), _fetch_scholarly_async()],
+        max_concurrency=2,
+        return_exceptions=False,
+    )
+    raw_items = list(web_items or []) + list(schol_items or [])
 
     seen: set[str] = set()
     deduped: List[dict] = []
     for it in raw_items:
-        if not it["title"] or not it["text"]:
+        if not it.get("title") or not it.get("text"):
             continue
-        key = (it["url"] or it["title"]).strip().lower()
-        if key in seen:
+        key = (
+            it["url"].strip().rstrip("/").lower()
+            if it.get("url")
+            else normalize_unicode_text(it["title"])
+        )
+        if not key or key in seen:
             continue
         seen.add(key)
         deduped.append(it)
@@ -184,7 +261,13 @@ def _gather(domain: str, myth: str) -> List[dict]:
             break
 
     if deduped:
-        set_cached_domain_result(domain, myth, deduped)
+        await asyncio.to_thread(
+            storage.cache_set,
+            cache_ns,
+            norm_myth,
+            deduped,
+            _VERIFY_MYTH_CACHE_TTL_SECONDS,
+        )
     return deduped
 
 
@@ -195,7 +278,8 @@ def _classify_nli_stance(
 ) -> Optional[List[NLIStanceItem]]:
     """
     Run structured Gemini NLI classification over fetched abstracts/snippets.
-    Distinguishes SUPPORTS vs REFUTES vs NUANCED vs UNRELATED with verbatim quote extraction.
+    Uses Flash model chain only (`prefer_reasoning=False`) with bounded `max_output_tokens`
+    and logs usage telemetry.
     """
     client = get_genai_client()
     if client is None or not items:
@@ -236,10 +320,12 @@ SOURCES TO CLASSIFY:
                         response_mime_type="application/json",
                         response_schema=NLIStanceBatchResponse,
                         temperature=0.0,
+                        max_output_tokens=_NLI_MAX_OUTPUT_TOKENS,
                     ),
                 )
             )
-            if response.text:
+            log_gemini_usage("verify_myth_nli", model_name, response)
+            if getattr(response, "text", None):
                 parsed = NLIStanceBatchResponse.model_validate_json(response.text)
                 return parsed.classifications
         except Exception as exc:
@@ -248,7 +334,7 @@ SOURCES TO CLASSIFY:
     return None
 
 
-def _score_domain(
+def _score_domain_sync(
     domain: str,
     myth: str,
     items: List[dict],
@@ -337,7 +423,6 @@ def _score_domain(
 
         quote_ok = _verify_verbatim_quote(cls.evidence_quote, source_blob)
         if not quote_ok:
-            # Reject hallucinated quotes: mark UNVERIFIED and exclude from domain score
             evaluated_sources.append(
                 {
                     "title": it["title"],
@@ -395,6 +480,14 @@ def _score_domain(
     }
 
 
+async def _score_domain_async(
+    domain: str,
+    myth: str,
+    items: List[dict],
+) -> Dict[str, Any]:
+    return await asyncio.to_thread(_score_domain_sync, domain, myth, items)
+
+
 def _preference_match(
     prefs: Dict[str, float],
     scores: Dict[str, Optional[int]],
@@ -415,7 +508,7 @@ def _preference_match(
 
 @router.post("/api/v1/verify-myth")
 @limiter.limit("10/minute")
-def verify_myth(request: Request, req: VerifyMythRequest) -> dict:
+async def verify_myth(request: Request, req: VerifyMythRequest) -> dict:
     unknown = [k for k in req.matching_preferences if k not in DOMAINS]
     if unknown:
         raise HTTPException(
@@ -423,18 +516,28 @@ def verify_myth(request: Request, req: VerifyMythRequest) -> dict:
         )
 
     myth = req.myth_prompt.strip()
-    with ThreadPoolExecutor(max_workers=len(DOMAINS)) as ex:
-        futures = {d: ex.submit(_gather, d, myth) for d in DOMAINS}
-        evidence = {d: f.result() for d, f in futures.items()}
+    domain_keys = list(DOMAINS.keys())
 
-    with ThreadPoolExecutor(max_workers=len(DOMAINS)) as ex:
-        score_futures = {d: ex.submit(_score_domain, d, myth, evidence[d]) for d in DOMAINS}
-        details = {d: f.result() for d, f in score_futures.items()}
+    gathered = await broker_gather_bounded(
+        [_gather_async(d, myth) for d in domain_keys],
+        max_concurrency=len(domain_keys),
+        return_exceptions=False,
+    )
+    evidence = dict(zip(domain_keys, gathered))
+
+    scored = await broker_gather_bounded(
+        [_score_domain_async(d, myth, evidence[d]) for d in domain_keys],
+        max_concurrency=len(domain_keys),
+        return_exceptions=False,
+    )
+    details = dict(zip(domain_keys, scored))
 
     domain_scores: Dict[str, Optional[int]] = {
-        d: details[d]["score"] for d in DOMAINS
+        d: details[d]["score"] for d in domain_keys
     }
-    prov_factor = PROVENANCE_FACTOR.get(req.provenance_type, PROVENANCE_FACTOR["unknown"])
+    prov_factor = PROVENANCE_FACTOR.get(
+        req.provenance_type, PROVENANCE_FACTOR["unknown"]
+    )
     composite_score = _preference_match(
         req.matching_preferences, domain_scores, req.provenance_type
     )

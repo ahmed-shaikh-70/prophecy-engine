@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { SlidersHorizontal, RefreshCw, Copy, Check, ExternalLink } from 'lucide-react';
 import {
   DomainWeights,
@@ -8,13 +8,22 @@ import {
 } from '../types/prophecy';
 import { apiFetch, extractApiError } from '../utils/apiClient';
 import { sanitizeHttpUrl } from '../utils/sanitizeUrl';
+import { clampText, MAX_QUERY_LEN } from '../utils/validationLimits';
 
 interface PreferenceWeightSlidersProps {
+  reportId?: string;
   activeQuery: string;
   pillars: FourPillars;
-  weights: DomainWeights;
-  onChangeWeights: (next: DomainWeights) => void;
+  weights?: DomainWeights;
+  onChangeWeights?: (next: DomainWeights) => void;
 }
+
+const DEFAULT_WEIGHTS: DomainWeights = {
+  occult_history: 80,
+  scriptural_concept: 75,
+  ancient_archaeology: 90,
+  scientific_myth: 85,
+};
 
 const PROVENANCE_FACTOR: Record<ProvenanceType, number> = {
   primary_source: 1.0,
@@ -64,6 +73,16 @@ const SLIDER_CONFIG: {
   },
 ];
 
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof Error && err.name === 'AbortError') ||
+    (typeof err === 'object' &&
+      err !== null &&
+      'name' in err &&
+      (err as { name?: unknown }).name === 'AbortError')
+  );
+}
+
 function getStanceBadgeClass(stance?: string): string {
   switch ((stance || '').toUpperCase()) {
     case 'SUPPORTS':
@@ -105,24 +124,50 @@ function computeCompositeScore(
 }
 
 export const PreferenceWeightSliders: React.FC<PreferenceWeightSlidersProps> = ({
+  reportId,
   activeQuery,
   pillars,
-  weights,
+  weights: controlledWeights,
   onChangeWeights,
 }) => {
   const baseId = useId();
   const provenanceSelectId = `${baseId}-provenance`;
+  const [internalWeights, setInternalWeights] = useState<DomainWeights>(DEFAULT_WEIGHTS);
   const [provenanceType, setProvenanceType] = useState<ProvenanceType>('scholarly');
   const [liveResult, setLiveResult] = useState<VerifyMythLiveResult | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
 
-  // Clear stale live backend verification when query changes
+  const syncAbortRef = useRef<AbortController | null>(null);
+  const weights = controlledWeights ?? internalWeights;
+
+  const updateWeights = (next: DomainWeights) => {
+    if (controlledWeights === undefined) {
+      setInternalWeights(next);
+    }
+    onChangeWeights?.(next);
+  };
+
+  // Abort any in-flight live sync and reset stale results when query or dossier changes
   useEffect(() => {
+    syncAbortRef.current?.abort();
+    syncAbortRef.current = null;
     setLiveResult(null);
     setSyncError(null);
-  }, [activeQuery]);
+    setIsSyncing(false);
+    if (controlledWeights === undefined) {
+      setInternalWeights(DEFAULT_WEIGHTS);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeQuery, reportId]);
+
+  useEffect(() => {
+    return () => {
+      syncAbortRef.current?.abort();
+      syncAbortRef.current = null;
+    };
+  }, []);
 
   const baseScores: Record<keyof DomainWeights, number> = {
     occult_history: pillars.esoteric.confidenceScore,
@@ -175,7 +220,7 @@ export const PreferenceWeightSliders: React.FC<PreferenceWeightSlidersProps> = (
   };
 
   const buildPayload = () => ({
-    myth_prompt: activeQuery,
+    myth_prompt: clampText(activeQuery.trim(), MAX_QUERY_LEN),
     provenance_type: provenanceType,
     matching_preferences: {
       occult_history: Number((weights.occult_history / 100).toFixed(2)),
@@ -186,26 +231,26 @@ export const PreferenceWeightSliders: React.FC<PreferenceWeightSlidersProps> = (
   });
 
   const handleSliderInput = (key: keyof DomainWeights, val: number) => {
-    onChangeWeights({ ...weights, [key]: val });
+    updateWeights({ ...weights, [key]: val });
   };
 
   const applyPreset = (preset: 'balanced' | 'empirical' | 'esoteric') => {
     if (preset === 'balanced') {
-      onChangeWeights({
+      updateWeights({
         occult_history: 75,
         scriptural_concept: 75,
         ancient_archaeology: 75,
         scientific_myth: 75,
       });
     } else if (preset === 'empirical') {
-      onChangeWeights({
+      updateWeights({
         occult_history: 15,
         scriptural_concept: 35,
         ancient_archaeology: 100,
         scientific_myth: 95,
       });
     } else {
-      onChangeWeights({
+      updateWeights({
         occult_history: 100,
         scriptural_concept: 90,
         ancient_archaeology: 30,
@@ -215,27 +260,45 @@ export const PreferenceWeightSliders: React.FC<PreferenceWeightSlidersProps> = (
   };
 
   const handleSyncLiveScores = async () => {
-    if (isSyncing || activeQuery.trim().length < 3) return;
+    const clampedQuery = clampText(activeQuery.trim(), MAX_QUERY_LEN);
+    if (isSyncing || clampedQuery.length < 3) return;
+
+    syncAbortRef.current?.abort();
+    const controller = new AbortController();
+    syncAbortRef.current = controller;
+
     setIsSyncing(true);
     setSyncError(null);
     try {
       const res = await apiFetch('/api/v1/verify-myth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify(buildPayload()),
       });
+      if (controller.signal.aborted) return;
+
       if (!res.ok) {
         const msg = await extractApiError(res, `Verify myth failed (${res.status})`);
         throw new Error(msg);
       }
       const data = (await res.json()) as VerifyMythLiveResult;
+      if (controller.signal.aborted) return;
       setLiveResult(data);
     } catch (err: unknown) {
+      if (controller.signal.aborted || isAbortError(err)) {
+        return;
+      }
       const message =
         err instanceof Error ? err.message : 'Unable to sync live domain scores.';
       setSyncError(message);
     } finally {
-      setIsSyncing(false);
+      if (syncAbortRef.current === controller) {
+        syncAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setIsSyncing(false);
+      }
     }
   };
 

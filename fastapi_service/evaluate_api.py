@@ -1,22 +1,20 @@
-import json
+import asyncio
 import logging
-import queue
-import re
-import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
+import uuid
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus, urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from google.genai import types
 
+from . import storage
 from .citation_registry import register_report_citations
-from .config import get_genai_client, get_model_chain, with_retry
-from .http_retry import get_cached_domain_result, set_cached_domain_result
-from .rag import run_evaluation_pipeline
+from .config import get_genai_client, get_model_chain, log_gemini_usage, with_retry
+from .evidence_broker import broker_gather_bounded
+from .grounding import normalize_unicode_text, titles_match_strict, verify_verbatim_quote
+from .rag import run_evaluation_pipeline, run_evaluation_pipeline_async
 from .rate_limit import limiter
 from .router import build_default_expansion, build_default_sub_queries, route_intent
 from .schemas import (
@@ -26,18 +24,21 @@ from .schemas import (
     ProphecyReportLLMOutput,
     RagDocument,
 )
-from .search_adapters import (
-    search_crossref,
-    search_google_books,
-    search_internet_archive,
-    search_openalex,
-    search_semantic_scholar,
-)
-from .search_api import live_search
+from .search_adapters import search_all_adapters_async
+from .search_api import live_search_async
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_EVALUATE_CACHE_TTL_SECONDS = 900
+_BRIEFING_CACHE_TTL_SECONDS = 600
+_STREAM_HEARTBEAT_SECONDS = 15.0
+_BRIEFING_MAX_OUTPUT_TOKENS = 2048
+_EVALUATE_MAX_OUTPUT_TOKENS = 8192
+
+_DEFAULT_SYNC_RAG_PIPELINE = run_evaluation_pipeline
+_DEFAULT_ASYNC_RAG_PIPELINE = run_evaluation_pipeline_async
 
 
 def _utc_iso_now() -> str:
@@ -45,7 +46,7 @@ def _utc_iso_now() -> str:
 
 
 def _norm_key(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+    return normalize_unicode_text(text)
 
 
 def _norm_url(url: str) -> str:
@@ -56,129 +57,259 @@ def _sanitize_http_url(url: Optional[str]) -> Optional[str]:
     raw = (url or "").strip()
     if not raw:
         return None
-    parsed = urlsplit(raw)
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
     if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
         return raw
     return None
 
 
-def _briefing_report_id(query: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", query.lower()).strip("-")
-    return f"search-{slug}"
-
-
 def _format_sse(event_name: str, payload: Any) -> str:
-    return f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
+    import json
+
+    return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-def _fetch_briefing_sources(query: str) -> Dict[str, List[Dict[str, Any]]]:
-    """Query live web and scholarly adapters in parallel with TTL caching and zero synthetic/unsafe URLs."""
-    cached = get_cached_domain_result("briefing", query)
+def _briefing_cache_key(query: str) -> str:
+    norm = _norm_key(query)
+    return f"sources:{norm or query.strip().lower()}"
+
+
+def _evaluate_cache_key(claim_text: str, category: str, run_rag: bool) -> str:
+    norm_claim = _norm_key(claim_text) or claim_text.strip().lower()
+    norm_cat = _norm_key(category) or category.strip().lower()
+    return f"{norm_claim}||{norm_cat}||{bool(run_rag)}"
+
+
+def _chunk_rank(chunk: Any) -> Tuple[float, float, float, float]:
+    return (
+        float(getattr(chunk, "cross_encoder_score", 0.0) or 0.0),
+        float(getattr(chunk, "hybrid_rrf_score", 0.0) or 0.0),
+        float(getattr(chunk, "dense_vector_score", 0.0) or 0.0),
+        float(getattr(chunk, "bm25_sparse_score", 0.0) or 0.0),
+    )
+
+
+def _chunk_body_text(chunk: Any) -> str:
+    parts: List[str] = []
+    matched = getattr(chunk, "matched_paragraph", None)
+    if matched:
+        parts.append(str(matched))
+    for p in getattr(chunk, "preceding_2_paragraphs", None) or ():
+        if p:
+            parts.append(str(p))
+    for p in getattr(chunk, "following_2_paragraphs", None) or ():
+        if p:
+            parts.append(str(p))
+    inflated = getattr(chunk, "inflated_window_text", None)
+    if inflated:
+        parts.append(str(inflated))
+    return "\n".join(parts)
+
+
+def _build_citation_record_from_source(src: Dict[str, Any]) -> Dict[str, Any]:
+    url = _sanitize_http_url(src.get("onlineSourceUrl") or src.get("urlOrArchiveRef"))
+    return {
+        "id": src.get("id"),
+        "title": str(src.get("title") or "").strip(),
+        "authorOrSource": src.get("authorOrSource"),
+        "work": src.get("work"),
+        "yearOrEra": src.get("yearOrEra"),
+        "pillar": src.get("pillar"),
+        "tierLabel": src.get("tierLabel"),
+        "stance": src.get("stance"),
+        "excerpt": src.get("primaryExcerpt"),
+        "url": url,
+        "sourcePlatform": src.get("sourcePlatform"),
+    }
+
+
+def _assemble_report_summary(report: Dict[str, Any]) -> str:
+    quick = str(report.get("quickKnowledgeSummary") or "").strip()
+    exec_sum = str((report.get("verdict") or {}).get("executiveSummary") or "").strip()
+    if exec_sum and quick and exec_sum != quick:
+        combined = f"{quick}\n\n{exec_sum}"
+    else:
+        combined = exec_sum or quick
+    return combined[:8000]
+
+
+def _extract_verified_citations_from_report(
+    report: Dict[str, Any],
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Collect strictly verified retrieved URLs and citation dicts from a report."""
+    urls: List[str] = []
+    citations: List[Dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    pillars = report.get("pillars") or {}
+    for p_key in ("academic", "historical", "scriptural", "esoteric"):
+        for src in (pillars.get(p_key) or {}).get("sources") or []:
+            if not isinstance(src, dict):
+                continue
+            is_verified = (
+                src.get("verificationStatus") == "Verified Retrieved"
+                and (src.get("quoteVerified") is True or src.get("verified") is True)
+            )
+            if not is_verified:
+                continue
+            safe_u = _sanitize_http_url(
+                src.get("onlineSourceUrl") or src.get("urlOrArchiveRef")
+            )
+            if safe_u:
+                nu = _norm_url(safe_u)
+                if nu not in seen_urls:
+                    seen_urls.add(nu)
+                    urls.append(safe_u)
+                citations.append(_build_citation_record_from_source(src))
+    return urls, citations
+
+
+async def _fetch_briefing_sources_async(query: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Query live web and scholarly adapters concurrently via evidence_broker with SQLite TTL caching."""
+    cache_key = _briefing_cache_key(query)
+    cached = await asyncio.to_thread(storage.cache_get, "briefing", cache_key)
     if cached is not None:
         return cached
 
-    google_results: List[Dict[str, Any]] = []
-    recommended_sources: List[Dict[str, Any]] = []
-
-    def _get_web():
+    async def _get_web() -> List[Dict[str, Any]]:
         try:
-            return live_search(q=query, engine="google").get("results", [])
+            res = await live_search_async(q=query, engine="google")
+            return list(res.get("results", []) or [])
         except Exception as exc:
             logger.debug("Briefing web search failed: %s", exc)
             return []
 
-    def _safe_adapter(fn, pillar: str) -> List[RagDocument]:
+    async def _get_scholarly() -> List[RagDocument]:
         try:
-            return fn(query, pillar)
+            tasks = [
+                ("semantic_scholar", query, "Academic Literature"),
+                ("openalex", query, "Academic Literature"),
+                ("google_books", query, "Books & Treatises"),
+                ("crossref", query, "Scholarly Articles"),
+                ("internet_archive", query, "Historical Archives"),
+            ]
+            return await search_all_adapters_async(tasks=tasks)
         except Exception as exc:
-            logger.debug(
-                "Briefing adapter %s failed: %s",
-                getattr(fn, "__name__", str(fn)),
-                exc,
-            )
+            logger.debug("Briefing scholarly adapters failed: %s", exc)
             return []
 
-    with ThreadPoolExecutor(max_workers=6) as executor:
-        fut_web = executor.submit(_get_web)
-        fut_s2 = executor.submit(_safe_adapter, search_semantic_scholar, "Academic Literature")
-        fut_oa = executor.submit(_safe_adapter, search_openalex, "Academic Literature")
-        fut_gb = executor.submit(_safe_adapter, search_google_books, "Books & Treatises")
-        fut_cr = executor.submit(_safe_adapter, search_crossref, "Scholarly Articles")
-        fut_ia = executor.submit(_safe_adapter, search_internet_archive, "Historical Archives")
+    web_items, schol_docs = await broker_gather_bounded(
+        [_get_web(), _get_scholarly()], max_concurrency=2, return_exceptions=False
+    )
 
-        seen_web_urls: set[str] = set()
-        for item in fut_web.result()[:6]:
-            safe_url = _sanitize_http_url(item.get("url"))
-            title = (item.get("title") or "").strip()
-            if not safe_url or not title or _norm_url(safe_url) in seen_web_urls:
-                continue
-            seen_web_urls.add(_norm_url(safe_url))
-            google_results.append(
-                {
-                    "title": title,
-                    "url": safe_url,
-                    "snippet": (item.get("snippet") or "").strip(),
-                    "sourceName": (item.get("source") or "Web Result").strip(),
-                }
-            )
+    google_results: List[Dict[str, Any]] = []
+    seen_web_urls: set[str] = set()
+    for item in (web_items or [])[:6]:
+        if not isinstance(item, dict):
+            continue
+        safe_url = _sanitize_http_url(item.get("url"))
+        title = (item.get("title") or "").strip()
+        if not safe_url or not title or _norm_url(safe_url) in seen_web_urls:
+            continue
+        seen_web_urls.add(_norm_url(safe_url))
+        google_results.append(
+            {
+                "title": title,
+                "url": safe_url,
+                "snippet": (item.get("snippet") or "").strip(),
+                "sourceName": (item.get("source") or "Web Result").strip(),
+            }
+        )
 
-        seen_schol: set[str] = set()
-        for doc in (
-            fut_s2.result()
-            + fut_oa.result()
-            + fut_gb.result()
-            + fut_cr.result()
-            + fut_ia.result()
-        ):
-            meta = doc.metadata or {}
-            title = str(meta.get("title") or "").strip()
-            safe_url = _sanitize_http_url(str(meta.get("url") or ""))
-            dedupe_key = _norm_url(safe_url or "") or _norm_key(title)
-            if not title or not dedupe_key or dedupe_key in seen_schol:
-                continue
-            seen_schol.add(dedupe_key)
-            snippet = (doc.paragraphs[0] if doc.paragraphs else doc.content or "").strip()
-            recommended_sources.append(
-                {
-                    "title": title,
-                    "author": str(meta.get("authors") or doc.source).strip() or doc.source,
-                    "type": doc.source,
-                    "work": str(
-                        meta.get("venue")
-                        or meta.get("publisher")
-                        or meta.get("year")
-                        or doc.source
-                    ),
-                    "description": snippet[:340],
-                    "url": safe_url,
-                }
-            )
+    recommended_sources: List[Dict[str, Any]] = []
+    seen_schol: set[str] = set()
+    for doc in schol_docs or []:
+        meta = doc.metadata or {}
+        title = str(meta.get("title") or "").strip()
+        safe_url = _sanitize_http_url(str(meta.get("url") or ""))
+        dedupe_key = _norm_url(safe_url or "") or _norm_key(title)
+        if not title or not dedupe_key or dedupe_key in seen_schol:
+            continue
+        seen_schol.add(dedupe_key)
+        snippet = (doc.paragraphs[0] if doc.paragraphs else doc.content or "").strip()
+        recommended_sources.append(
+            {
+                "title": title,
+                "author": str(meta.get("authors") or doc.source).strip() or doc.source,
+                "type": doc.source,
+                "work": str(
+                    meta.get("venue")
+                    or meta.get("publisher")
+                    or meta.get("year")
+                    or doc.source
+                ),
+                "description": snippet[:340],
+                "url": safe_url,
+            }
+        )
 
     result = {
         "googleResults": google_results[:6],
         "recommendedSources": recommended_sources[:8],
     }
     if result["googleResults"] or result["recommendedSources"]:
-        set_cached_domain_result("briefing", query, result)
+        await asyncio.to_thread(
+            storage.cache_set,
+            "briefing",
+            cache_key,
+            result,
+            _BRIEFING_CACHE_TTL_SECONDS,
+        )
     return result
+
+
+def _synthesize_briefing_sync(prompt: str) -> Tuple[str, List[str], List[str]]:
+    client = get_genai_client()
+    if client is None:
+        return "", [], []
+
+    for model_name in get_model_chain(prefer_reasoning=False):
+        try:
+            response = with_retry(
+                lambda m=model_name: client.models.generate_content(
+                    model=m,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=GroundedBriefingLLMOutput,
+                        temperature=0.2,
+                        max_output_tokens=_BRIEFING_MAX_OUTPUT_TOKENS,
+                    ),
+                )
+            )
+            log_gemini_usage("search_briefing", model_name, response)
+            if getattr(response, "text", None):
+                parsed = GroundedBriefingLLMOutput.model_validate_json(response.text)
+                return (
+                    parsed.summary.strip(),
+                    [k.strip() for k in parsed.keyTakeaways if k.strip()],
+                    [t.strip() for t in parsed.relatedTopics if t.strip()],
+                )
+        except Exception as exc:
+            logger.warning("Grounded briefing synthesis (%s) failed: %s", model_name, exc)
+    return "", [], []
 
 
 @router.post("/api/v1/search/briefing")
 @limiter.limit("15/minute")
-def fast_search_briefing(request: Request, req: BriefingRequest):
+async def fast_search_briefing(request: Request, req: BriefingRequest):
     """
     Grounded Knowledge Briefing routed exclusively through live adapters
     (SerpApi, Semantic Scholar, OpenAlex, Google Books, Crossref, Internet Archive).
-    Strips unsafe URLs and registers live citation ownership server-side.
+    Assigns UUID briefing IDs, strips unsafe URLs, and registers verified citations + summary.
     """
     query = (req.query or "").strip()
     category = (req.category or "General Inquiry").strip()
     if len(query) < 2:
         raise HTTPException(
-            status_code=400, detail="Please enter a valid search term (minimum 2 characters)."
+            status_code=400,
+            detail="Please enter a valid search term (minimum 2 characters).",
         )
 
-    fetched = _fetch_briefing_sources(query)
+    briefing_id = f"briefing-{uuid.uuid4().hex}"
+    fetched = await _fetch_briefing_sources_async(query)
 
     google_results: List[Dict[str, Any]] = []
     for item in fetched.get("googleResults", []):
@@ -194,6 +325,7 @@ def fast_search_briefing(request: Request, req: BriefingRequest):
     if not google_results and not recommended_sources:
         return {
             "searchResult": {
+                "reportId": briefing_id,
                 "query": query,
                 "category": category,
                 "timestamp": _utc_iso_now(),
@@ -211,17 +343,6 @@ def fast_search_briefing(request: Request, req: BriefingRequest):
             }
         }
 
-    briefing_urls = [
-        u
-        for u in (
-            [r["url"] for r in google_results]
-            + [s["url"] for s in recommended_sources if s.get("url")]
-        )
-        if u
-    ]
-    if briefing_urls:
-        register_report_citations(_briefing_report_id(query), briefing_urls)
-
     evidence_lines: List[str] = []
     for idx, r in enumerate(google_results, 1):
         evidence_lines.append(
@@ -232,13 +353,7 @@ def fast_search_briefing(request: Request, req: BriefingRequest):
             f"[Scholar {idx}] Title: {s['title']} | Author: {s['author']} ({s['work']}) | Excerpt: {s['description']}"
         )
 
-    summary = ""
-    key_takeaways: List[str] = []
-    related_topics: List[str] = []
-
-    client = get_genai_client()
-    if client is not None:
-        prompt = f"""
+    prompt = f"""
 You are a strictly grounded research briefing synthesizer for Prophecy Engine.
 User query: "{query}"
 Domain: "{category}"
@@ -249,31 +364,16 @@ Do NOT invent facts, citations, or URLs not supported by these retrieved snippet
 RETRIEVED LIVE EVIDENCE:
 {chr(10).join(evidence_lines)}
 """
-        for model_name in get_model_chain(prefer_reasoning=False):
-            try:
-                response = with_retry(
-                    lambda m=model_name: client.models.generate_content(
-                        model=m,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            response_schema=GroundedBriefingLLMOutput,
-                            temperature=0.2,
-                        ),
-                    )
-                )
-                if response.text:
-                    parsed = GroundedBriefingLLMOutput.model_validate_json(response.text)
-                    summary = parsed.summary.strip()
-                    key_takeaways = [k.strip() for k in parsed.keyTakeaways if k.strip()]
-                    related_topics = [t.strip() for t in parsed.relatedTopics if t.strip()]
-                    break
-            except Exception as exc:
-                logger.warning("Grounded briefing synthesis (%s) failed: %s", model_name, exc)
+
+    summary, key_takeaways, related_topics = await asyncio.to_thread(
+        _synthesize_briefing_sync, prompt
+    )
 
     if not summary:
         top_titles = [
-            item["title"] for item in (google_results + recommended_sources)[:4] if item.get("title")
+            item["title"]
+            for item in (google_results + recommended_sources)[:4]
+            if item.get("title")
         ]
         summary = (
             f'Retrieved {len(google_results)} live web result(s) and {len(recommended_sources)} scholarly record(s) '
@@ -284,8 +384,51 @@ RETRIEVED LIVE EVIDENCE:
             for item in (google_results + recommended_sources)[:4]
         ]
 
+    briefing_citations: List[Dict[str, Any]] = []
+    briefing_urls: List[str] = []
+    for idx, r in enumerate(google_results):
+        u = r.get("url")
+        if u:
+            briefing_urls.append(u)
+            briefing_citations.append(
+                {
+                    "id": f"web-{idx}",
+                    "title": r.get("title") or "",
+                    "sourcePlatform": r.get("sourceName"),
+                    "excerpt": r.get("snippet"),
+                    "url": u,
+                    "pillar": "web",
+                }
+            )
+    for idx, s in enumerate(recommended_sources):
+        u = s.get("url")
+        if u:
+            briefing_urls.append(u)
+            briefing_citations.append(
+                {
+                    "id": f"rec-{idx}",
+                    "title": s.get("title") or "",
+                    "authorOrSource": s.get("author"),
+                    "work": s.get("work"),
+                    "sourcePlatform": s.get("type"),
+                    "excerpt": s.get("description"),
+                    "url": u,
+                    "pillar": "academic",
+                }
+            )
+
+    if briefing_urls or summary:
+        await asyncio.to_thread(
+            register_report_citations,
+            briefing_id,
+            briefing_urls,
+            briefing_citations,
+            summary[:8000],
+        )
+
     return {
         "searchResult": {
+            "reportId": briefing_id,
             "query": query,
             "category": category,
             "timestamp": _utc_iso_now(),
@@ -299,74 +442,285 @@ RETRIEVED LIVE EVIDENCE:
     }
 
 
-def _extract_verified_urls_from_payload(payload: Dict[str, Any]) -> List[str]:
-    """Collect verified retrieved URLs from a cached or synthesized evaluation payload."""
-    urls: List[str] = []
-    report = payload.get("report") or {}
-    pillars = report.get("pillars") or {}
-    for p_key in ("academic", "historical", "scriptural", "esoteric"):
-        for src in (pillars.get(p_key) or {}).get("sources") or []:
-            if src.get("verificationStatus") == "Verified Retrieved":
-                safe_u = _sanitize_http_url(src.get("onlineSourceUrl") or src.get("urlOrArchiveRef"))
-                if safe_u:
-                    urls.append(safe_u)
-    rag_verdict = payload.get("rag_verdict") or {}
-    for chunk in rag_verdict.get("inflated_chunks") or []:
-        safe_u = _sanitize_http_url(chunk.get("url"))
-        if safe_u:
-            urls.append(safe_u)
-    return urls
-
-
-def _evaluate_claim_core(
-    claim_text: str,
-    category: str,
-    run_rag: bool,
-    on_stage: Optional[Callable[[str, str], None]] = None,
-) -> Dict[str, Any]:
-    """Core 4-pillar epistemic evaluation with TTL caching, RAG grounding, and strict citation verification."""
-
-    def _emit_stage(stage: str, message: str) -> None:
-        if on_stage is not None:
-            on_stage(stage, message)
-
-    cache_key = f"{claim_text}||{category}||{run_rag}"
-    cached = get_cached_domain_result("evaluate", cache_key)
-    if cached is not None:
-        _emit_stage("cache", "Returning cached 4-pillar epistemic dossier...")
-        cached_report_id = (cached.get("report") or {}).get("id")
-        if cached_report_id:
-            cached_urls = _extract_verified_urls_from_payload(cached)
-            if cached_urls:
-                register_report_citations(cached_report_id, cached_urls)
-        return cached
-
+def _synthesize_report_sync(prompt: str) -> Dict[str, Any]:
     client = get_genai_client()
     if client is None:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured.")
 
-    _emit_stage("routing", "Analyzing claim intent & generating cross-linguistic vectors...")
-    router_response = route_intent(claim_text)
-    effective_sub_queries = router_response.sub_queries or build_default_sub_queries(claim_text)
+    last_err: Optional[Exception] = None
+    for model_name in get_model_chain(prefer_reasoning=True):
+        try:
+            response = with_retry(
+                lambda m=model_name: client.models.generate_content(
+                    model=m,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=ProphecyReportLLMOutput,
+                        temperature=0.2,
+                        max_output_tokens=_EVALUATE_MAX_OUTPUT_TOKENS,
+                    ),
+                )
+            )
+            log_gemini_usage("evaluate_synthesis", model_name, response)
+            if getattr(response, "text", None):
+                return ProphecyReportLLMOutput.model_validate_json(
+                    response.text
+                ).model_dump()
+        except Exception as exc:
+            last_err = exc
+            logger.warning("4-pillar synthesis (%s) failed: %s", model_name, exc)
+
+    raise HTTPException(
+        status_code=502,
+        detail=f"Evaluation synthesis failed: {last_err or 'Empty model response.'}",
+    )
+
+
+def _apply_strict_grounding(
+    parsed_report: Dict[str, Any],
+    rag_verdict: Any,
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """
+    Strictly match retrieved RAG chunks to synthesized pillar citations using:
+    - Score-sorted chunk lists per URL and title (never overwriting higher-scoring chunks)
+    - Strict Unicode title matching (`grounding.titles_match_strict`)
+    - Verbatim quote verification (`grounding.verify_verbatim_quote`)
+    Routes unverified or quote-mismatched leads into `pillar.unverifiedLeads`.
+    Returns `(verified_urls, verified_citations)` for citation_registry.
+    """
+    chunks_by_url: Dict[str, List[Any]] = {}
+    chunks_by_title: Dict[str, List[Any]] = {}
+    all_chunks_sorted: List[Any] = []
+    retrieved_url_set: set[str] = set()
+
+    if rag_verdict and getattr(rag_verdict, "inflated_chunks", None):
+        all_chunks_sorted = sorted(
+            list(rag_verdict.inflated_chunks),
+            key=_chunk_rank,
+            reverse=True,
+        )
+        for chunk in all_chunks_sorted:
+            safe_chunk_url = _sanitize_http_url(getattr(chunk, "url", None))
+            if safe_chunk_url:
+                norm_u = _norm_url(safe_chunk_url)
+                retrieved_url_set.add(norm_u)
+                chunks_by_url.setdefault(norm_u, []).append(chunk)
+            nt = _norm_key(getattr(chunk, "title", "") or "")
+            if nt:
+                chunks_by_title.setdefault(nt, []).append(chunk)
+
+    verified_urls: List[str] = []
+    seen_verified_urls: set[str] = set()
+    verified_citations: List[Dict[str, Any]] = []
+    verified_url_set: set[str] = set()
+
+    pillars_dict = parsed_report.get("pillars") or {}
+    for p_key in ("academic", "historical", "scriptural", "esoteric"):
+        pillar_obj = pillars_dict.get(p_key)
+        if not isinstance(pillar_obj, dict):
+            continue
+
+        verified_sources: List[Dict[str, Any]] = []
+        unverified_leads: List[Dict[str, Any]] = []
+
+        for src in pillar_obj.get("sources") or []:
+            if not isinstance(src, dict):
+                continue
+
+            src["bm25Score"] = None
+            src["denseVectorScore"] = None
+            src["crossEncoderScore"] = None
+            src["precedingTwoParagraphs"] = None
+            src["followingTwoParagraphs"] = None
+
+            candidates: List[Any] = []
+            seen_chunk_ids: set[int] = set()
+
+            def _add_candidate(ch: Any) -> None:
+                obj_id = id(ch)
+                if obj_id not in seen_chunk_ids:
+                    seen_chunk_ids.add(obj_id)
+                    candidates.append(ch)
+
+            for field_name in ("onlineSourceUrl", "urlOrArchiveRef"):
+                cand_url = _sanitize_http_url(src.get(field_name))
+                if cand_url:
+                    for ch in chunks_by_url.get(_norm_url(cand_url), ()):
+                        _add_candidate(ch)
+
+            claimed_title = str(src.get("title") or "").strip()
+            if claimed_title:
+                norm_claimed = _norm_key(claimed_title)
+                for ch in chunks_by_title.get(norm_claimed, ()):
+                    _add_candidate(ch)
+                for ch in all_chunks_sorted:
+                    if titles_match_strict(claimed_title, getattr(ch, "title", "")):
+                        _add_candidate(ch)
+
+            candidates.sort(key=_chunk_rank, reverse=True)
+
+            claimed_excerpt = str(src.get("primaryExcerpt") or "").strip()
+            verified_chunk = None
+            for cand in candidates:
+                body_text = _chunk_body_text(cand)
+                if verify_verbatim_quote(claimed_excerpt, body_text):
+                    verified_chunk = cand
+                    break
+
+            if verified_chunk is not None:
+                src["bm25Score"] = verified_chunk.bm25_sparse_score
+                src["denseVectorScore"] = verified_chunk.dense_vector_score
+                src["crossEncoderScore"] = verified_chunk.cross_encoder_score
+                src["precedingTwoParagraphs"] = verified_chunk.preceding_2_paragraphs or None
+                src["followingTwoParagraphs"] = verified_chunk.following_2_paragraphs or None
+                src["verificationStatus"] = "Verified Retrieved"
+                src["quoteVerified"] = True
+                src["verified"] = True
+                src["sourceBadge"] = "Verified Retrieved"
+                matched_url = _sanitize_http_url(verified_chunk.url)
+                src["onlineSourceUrl"] = matched_url
+                src["urlOrArchiveRef"] = matched_url
+                if matched_url:
+                    nu = _norm_url(matched_url)
+                    verified_url_set.add(nu)
+                    if nu not in seen_verified_urls:
+                        seen_verified_urls.add(nu)
+                        verified_urls.append(matched_url)
+                    verified_citations.append(_build_citation_record_from_source(src))
+                verified_sources.append(src)
+            else:
+                src["verificationStatus"] = "Unverified Lead"
+                src["quoteVerified"] = False
+                src["verified"] = False
+                src["sourceBadge"] = "Unverified Lead"
+                src["onlineSourceUrl"] = None
+                src["urlOrArchiveRef"] = None
+                unverified_leads.append(src)
+
+        pillar_obj["sources"] = verified_sources
+        pillar_obj["unverifiedLeads"] = unverified_leads
+
+    for loc in parsed_report.get("physicalManuscriptLocations") or []:
+        if not isinstance(loc, dict):
+            continue
+        inst = (loc.get("institutionName") or "").strip()
+        city = (loc.get("city") or "").strip()
+        country = (loc.get("country") or "").strip()
+        maps_query = f"{inst} {city} {country}".strip() or "Historical Manuscript Archive"
+        loc["googleMapsUrl"] = (
+            f"https://www.google.com/maps/search/?api=1&query={quote_plus(maps_query)}"
+        )
+        scan_url = _sanitize_http_url(loc.get("digitalScanUrl"))
+        if scan_url and _norm_url(scan_url) in verified_url_set:
+            loc["digitalScanUrl"] = scan_url
+        elif scan_url and _norm_url(scan_url) in retrieved_url_set and verified_url_set:
+            loc["digitalScanUrl"] = scan_url
+        else:
+            loc["digitalScanUrl"] = None
+
+    for book in parsed_report.get("recommendedBooks") or []:
+        if not isinstance(book, dict):
+            continue
+        arch_url = _sanitize_http_url(book.get("archiveOrSearchUrl"))
+        if arch_url and _norm_url(arch_url) in verified_url_set:
+            book["archiveOrSearchUrl"] = arch_url
+        else:
+            b_title = (book.get("title") or "").strip()
+            b_author = (book.get("author") or "").strip()
+            book["archiveOrSearchUrl"] = (
+                f"https://scholar.google.com/scholar?q={quote_plus(f'{b_title} {b_author}'.strip())}"
+            )
+
+    return verified_urls, verified_citations
+
+
+async def _evaluate_claim_core_async(
+    claim_text: str,
+    category: str,
+    run_rag: bool,
+    on_stage: Optional[Callable[[str, str], Awaitable[None]]] = None,
+    is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
+) -> Dict[str, Any]:
+    """Core async 4-pillar epistemic evaluation with SQLite caching, RAG grounding, and strict verification."""
+
+    async def _emit_stage(stage: str, message: str) -> None:
+        if on_stage is not None:
+            await on_stage(stage, message)
+
+    async def _abort_if_disconnected() -> None:
+        if is_disconnected is not None and await is_disconnected():
+            raise asyncio.CancelledError("Client disconnected")
+
+    cache_key = _evaluate_cache_key(claim_text, category, run_rag)
+    cached = await asyncio.to_thread(storage.cache_get, "evaluate", cache_key)
+    if cached is not None:
+        await _emit_stage("cache", "Returning cached 4-pillar epistemic dossier...")
+        cached_report = cached.get("report") or {}
+        cached_report_id = cached_report.get("id")
+        if cached_report_id:
+            cached_urls, cached_citations = _extract_verified_citations_from_report(
+                cached_report
+            )
+            cached_summary = _assemble_report_summary(cached_report)
+            if cached_urls or cached_citations or cached_summary:
+                await asyncio.to_thread(
+                    register_report_citations,
+                    cached_report_id,
+                    cached_urls,
+                    cached_citations,
+                    cached_summary,
+                )
+        return cached
+
+    if get_genai_client() is None:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured.")
+
+    await _abort_if_disconnected()
+    await _emit_stage(
+        "routing", "Analyzing claim intent & generating cross-linguistic vectors..."
+    )
+    router_response = await asyncio.to_thread(route_intent, claim_text)
+    effective_sub_queries = router_response.sub_queries or build_default_sub_queries(
+        claim_text
+    )
     effective_expansion = (
         router_response.domain_vocabulary_mapping or build_default_expansion(claim_text)
     )
 
+    await _abort_if_disconnected()
     rag_verdict = None
     if run_rag:
-        _emit_stage(
+        await _emit_stage(
             "rag",
             "Querying primary cuneiform, scriptural corpora & academic databases...",
         )
         try:
-            rag_verdict = run_evaluation_pipeline(
-                claim_text,
-                effective_sub_queries,
-                synthesize_verdict=False,
-            )
+            if run_evaluation_pipeline_async is not _DEFAULT_ASYNC_RAG_PIPELINE:
+                rag_verdict = await run_evaluation_pipeline_async(
+                    claim_text,
+                    effective_sub_queries,
+                    synthesize_verdict=False,
+                )
+            elif run_evaluation_pipeline is not _DEFAULT_SYNC_RAG_PIPELINE:
+                rag_verdict = await asyncio.to_thread(
+                    run_evaluation_pipeline,
+                    claim_text,
+                    effective_sub_queries,
+                    False,
+                )
+            else:
+                rag_verdict = await run_evaluation_pipeline_async(
+                    claim_text,
+                    effective_sub_queries,
+                    synthesize_verdict=False,
+                )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             logger.warning("Ephemeral RAG stage skipped due to error: %s", exc)
 
+    await _abort_if_disconnected()
     rag_context_block = ""
     if rag_verdict:
         chunk_blocks: List[str] = []
@@ -386,7 +740,7 @@ def _evaluate_claim_core(
         if chunk_blocks:
             joined = "\n\n---\n\n".join(chunk_blocks)
             rag_context_block = f"""
-RETRIEVED GROUNDING CONTEXT (CITE RELEVANT CHUNKS BELOW BY EXACT TITLE & URL; NEVER INVENT OR FABRICATE URLs):
+RETRIEVED GROUNDING CONTEXT (CITE RELEVANT CHUNKS BELOW BY EXACT TITLE, EXACT VERBATIM EXCERPT, & URL; NEVER INVENT OR FABRICATE URLs):
 {joined}
 
 RAG TELEMETRY NOTE:
@@ -412,7 +766,7 @@ MANDATORY RULES & CAPABILITIES:
 3. 4-PILLAR VERIFICATION:
    - Populate `pillars` (`academic`, `historical`, `scriptural`, `esoteric`), each with `stanceSummary`, `confidenceScore` (0-100), `evidenceStatus`, `keyFindings`, and `sources`.
    - For each source include: `id`, `pillar`, `tier` (1=Primary/Peer-reviewed, 2=Classical Scholarly, 3=Secondary/Historiography, 4=Folkloric/Occult), `tierLabel`, `title`, `authorOrSource`, `yearOrEra`, `work`, `manuscriptOrCatalogId`, `primaryExcerpt`, `surroundingContext`, `extendedContextWindow`, `stance` (Supports | Refutes | Provides Context | Debunked), `onlineSourceUrl`, `sourcePlatform`, `methodologyOrProvenance`, and `physicalLocationId`.
-   - When citing a retrieved `[CHUNK i]` passage above, use its exact `title` and `URL` in `onlineSourceUrl`. NEVER invent, guess, or fabricate URLs — if a source is not from a retrieved chunk above, set `onlineSourceUrl` and `urlOrArchiveRef` to null.
+   - When citing a retrieved `[CHUNK i]` passage above, use its exact `title`, exact verbatim `primaryExcerpt` substring from the passage, and `URL` in `onlineSourceUrl`. NEVER invent, guess, or fabricate URLs — if a source is not from a retrieved chunk above, set `onlineSourceUrl` and `urlOrArchiveRef` to null.
    - Do NOT invent `bm25Score`, `denseVectorScore`, `crossEncoderScore`, `precedingTwoParagraphs`, or `followingTwoParagraphs` — leave them unset (null); real retrieval telemetry is attached by the backend pipeline.
 
 4. DOMAIN-SPECIFIC QUERY EXPANSION:
@@ -431,46 +785,18 @@ MANDATORY RULES & CAPABILITIES:
    - Only cite real, historically documented manuscripts, shelfmarks, and repositories.
 """
 
-    _emit_stage(
+    await _emit_stage(
         "synthesis",
         "Synthesizing 4-pillar cross-evaluation, historical timeline & strict hierarchy audit...",
     )
-    parsed_report: Optional[Dict[str, Any]] = None
-    last_err: Optional[Exception] = None
-    for model_name in get_model_chain(prefer_reasoning=True):
-        try:
-            response = with_retry(
-                lambda m=model_name: client.models.generate_content(
-                    model=m,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=ProphecyReportLLMOutput,
-                        temperature=0.2,
-                    ),
-                )
-            )
-            if response.text:
-                parsed_report = ProphecyReportLLMOutput.model_validate_json(
-                    response.text
-                ).model_dump()
-                break
-        except Exception as exc:
-            last_err = exc
-            logger.warning("4-pillar synthesis (%s) failed: %s", model_name, exc)
+    parsed_report = await asyncio.to_thread(_synthesize_report_sync, prompt)
 
-    if parsed_report is None:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Evaluation synthesis failed: {last_err or 'Empty model response.'}",
-        )
-
-    _emit_stage(
+    await _abort_if_disconnected()
+    await _emit_stage(
         "grounding",
-        "Auditing citation provenance, manuscript URLs & retrieval telemetry...",
+        "Auditing citation provenance, verbatim quotes, manuscript URLs & retrieval telemetry...",
     )
 
-    # Backfill domainExpansion from effective router/default vectors if omitted
     if not parsed_report.get("domainExpansion"):
         parsed_report["domainExpansion"] = {
             "academicVector": effective_sub_queries.academic_literature,
@@ -483,96 +809,9 @@ MANDATORY RULES & CAPABILITIES:
             "esotericMotifIndexCodes": effective_expansion.esoteric_folklore_motifs,
         }
 
-    # Build lookup of real retrieved RAG chunks for strict citation grounding
-    retrieved_url_set: set[str] = set()
-    chunk_by_url: Dict[str, Any] = {}
-    chunk_by_title: Dict[str, Any] = {}
-    verified_urls: List[str] = []
-
-    if rag_verdict and rag_verdict.inflated_chunks:
-        for chunk in rag_verdict.inflated_chunks:
-            safe_chunk_url = _sanitize_http_url(chunk.url)
-            if safe_chunk_url:
-                norm_u = _norm_url(safe_chunk_url)
-                retrieved_url_set.add(norm_u)
-                chunk_by_url[norm_u] = chunk
-                verified_urls.append(safe_chunk_url)
-            nt = _norm_key(chunk.title)
-            if nt:
-                chunk_by_title[nt] = chunk
-
-    pillars_dict = parsed_report.get("pillars") or {}
-    for p_key in ("academic", "historical", "scriptural", "esoteric"):
-        pillar_obj = pillars_dict.get(p_key) or {}
-        for src in pillar_obj.get("sources") or []:
-            src["bm25Score"] = None
-            src["denseVectorScore"] = None
-            src["crossEncoderScore"] = None
-            src["precedingTwoParagraphs"] = None
-            src["followingTwoParagraphs"] = None
-
-            matched_chunk = None
-            for field_name in ("onlineSourceUrl", "urlOrArchiveRef"):
-                cand_url = _sanitize_http_url(src.get(field_name))
-                if cand_url and _norm_url(cand_url) in chunk_by_url:
-                    matched_chunk = chunk_by_url[_norm_url(cand_url)]
-                    break
-
-            if matched_chunk is None:
-                src_title = _norm_key(src.get("title") or "")
-                if src_title and src_title in chunk_by_title:
-                    matched_chunk = chunk_by_title[src_title]
-                elif len(src_title) >= 12:
-                    for c_title, chunk in chunk_by_title.items():
-                        if src_title in c_title or c_title in src_title:
-                            matched_chunk = chunk
-                            break
-
-            if matched_chunk is not None:
-                src["bm25Score"] = matched_chunk.bm25_sparse_score
-                src["denseVectorScore"] = matched_chunk.dense_vector_score
-                src["crossEncoderScore"] = matched_chunk.cross_encoder_score
-                src["precedingTwoParagraphs"] = matched_chunk.preceding_2_paragraphs or None
-                src["followingTwoParagraphs"] = matched_chunk.following_2_paragraphs or None
-                src["verificationStatus"] = "Verified Retrieved"
-                matched_url = _sanitize_http_url(matched_chunk.url)
-                src["onlineSourceUrl"] = matched_url
-                if matched_url:
-                    src["urlOrArchiveRef"] = matched_url
-                    verified_urls.append(matched_url)
-                elif _sanitize_http_url(src.get("urlOrArchiveRef")):
-                    src["urlOrArchiveRef"] = None
-            else:
-                src["verificationStatus"] = "Unverified (Model Memory)"
-                src["onlineSourceUrl"] = None
-                src["urlOrArchiveRef"] = None
-
-    for loc in parsed_report.get("physicalManuscriptLocations") or []:
-        inst = (loc.get("institutionName") or "").strip()
-        city = (loc.get("city") or "").strip()
-        country = (loc.get("country") or "").strip()
-        maps_query = f"{inst} {city} {country}".strip()
-        loc["googleMapsUrl"] = (
-            f"https://www.google.com/maps/search/?api=1&query={quote_plus(maps_query)}"
-        )
-        scan_url = _sanitize_http_url(loc.get("digitalScanUrl"))
-        if scan_url and _norm_url(scan_url) in retrieved_url_set:
-            loc["digitalScanUrl"] = scan_url
-            verified_urls.append(scan_url)
-        else:
-            loc["digitalScanUrl"] = None
-
-    for book in parsed_report.get("recommendedBooks") or []:
-        arch_url = _sanitize_http_url(book.get("archiveOrSearchUrl"))
-        if arch_url and _norm_url(arch_url) in retrieved_url_set:
-            book["archiveOrSearchUrl"] = arch_url
-            verified_urls.append(arch_url)
-        else:
-            b_title = (book.get("title") or "").strip()
-            b_author = (book.get("author") or "").strip()
-            book["archiveOrSearchUrl"] = (
-                f"https://scholar.google.com/scholar?q={quote_plus(f'{b_title} {b_author}'.strip())}"
-            )
+    verified_urls, verified_citations = _apply_strict_grounding(
+        parsed_report, rag_verdict
+    )
 
     if (
         rag_verdict is not None
@@ -604,7 +843,7 @@ MANDATORY RULES & CAPABILITIES:
             "contextWindowRadiusParagraphs": 0,
         }
 
-    report_id = f"eval-{int(time.time() * 1000)}"
+    report_id = f"eval-{uuid.uuid4().hex}"
     full_report = {
         "id": report_id,
         "query": claim_text,
@@ -614,21 +853,34 @@ MANDATORY RULES & CAPABILITIES:
         **parsed_report,
     }
 
-    if verified_urls:
-        register_report_citations(report_id, verified_urls)
+    assembled_summary = _assemble_report_summary(full_report)
+    if verified_urls or verified_citations or assembled_summary:
+        await asyncio.to_thread(
+            register_report_citations,
+            report_id,
+            verified_urls,
+            verified_citations,
+            assembled_summary,
+        )
 
     result_payload = {
         "report": full_report,
         "router_data": router_response.model_dump(),
         "rag_verdict": rag_verdict.model_dump() if rag_verdict else None,
     }
-    set_cached_domain_result("evaluate", cache_key, result_payload)
+    await asyncio.to_thread(
+        storage.cache_set,
+        "evaluate",
+        cache_key,
+        result_payload,
+        _EVALUATE_CACHE_TTL_SECONDS,
+    )
     return result_payload
 
 
 @router.post("/api/v1/evaluate")
 @limiter.limit("10/minute")
-def evaluate_claim(request: Request, req: EvaluateRequest):
+async def evaluate_claim(request: Request, req: EvaluateRequest):
     """Unified 4-Pillar Epistemic Evaluation combining Intent Routing, Ephemeral RAG, and Honest Telemetry."""
     claim_text = (req.claim or req.query or "").strip()
     category = (req.category or "Occult History").strip()
@@ -638,13 +890,13 @@ def evaluate_claim(request: Request, req: EvaluateRequest):
             status_code=400, detail="Please provide a valid query (minimum 3 characters)."
         )
 
-    return _evaluate_claim_core(claim_text, category, req.run_rag)
+    return await _evaluate_claim_core_async(claim_text, category, req.run_rag)
 
 
 @router.post("/api/v1/evaluate/stream")
 @limiter.limit("10/minute")
-def evaluate_claim_stream(request: Request, req: EvaluateRequest):
-    """Server-Sent Events (SSE) stream of 4-Pillar Epistemic Evaluation stages and final dossier."""
+async def evaluate_claim_stream(request: Request, req: EvaluateRequest):
+    """Async Server-Sent Events (SSE) stream with 15s keepalive heartbeats and disconnect cancellation."""
     claim_text = (req.claim or req.query or "").strip()
     category = (req.category or "Occult History").strip()
 
@@ -653,37 +905,67 @@ def evaluate_claim_stream(request: Request, req: EvaluateRequest):
             status_code=400, detail="Please provide a valid query (minimum 3 characters)."
         )
 
-    event_queue: queue.Queue[Optional[Tuple[str, Any]]] = queue.Queue()
+    event_queue: asyncio.Queue[Optional[Tuple[str, Any]]] = asyncio.Queue()
 
-    def _on_stage(stage: str, message: str) -> None:
-        event_queue.put(("stage", {"stage": stage, "message": message}))
+    async def _on_stage(stage: str, message: str) -> None:
+        await event_queue.put(("stage", {"stage": stage, "message": message}))
 
-    def _worker() -> None:
+    async def _is_disconnected() -> bool:
+        return await request.is_disconnected()
+
+    async def _worker() -> None:
         try:
-            payload = _evaluate_claim_core(
+            payload = await _evaluate_claim_core_async(
                 claim_text,
                 category,
                 req.run_rag,
                 on_stage=_on_stage,
+                is_disconnected=_is_disconnected,
             )
-            event_queue.put(("result", payload))
+            await event_queue.put(("result", payload))
+        except asyncio.CancelledError:
+            logger.info("SSE evaluation task cancelled for query disconnect")
+            raise
         except HTTPException as exc:
-            event_queue.put(("error", {"detail": exc.detail}))
-        except Exception as exc:
+            await event_queue.put(("error", {"detail": exc.detail}))
+        except Exception:
             logger.exception("SSE evaluation stream failed")
-            event_queue.put(("error", {"detail": str(exc)}))
+            await event_queue.put(
+                ("error", {"detail": "Evaluation stream failed due to an internal error."})
+            )
         finally:
-            event_queue.put(None)
+            await event_queue.put(None)
 
-    threading.Thread(target=_worker, daemon=True).start()
+    worker_task = asyncio.create_task(_worker())
 
-    def _event_generator():
-        while True:
-            item = event_queue.get()
-            if item is None:
-                break
-            event_name, payload = item
-            yield _format_sse(event_name, payload)
+    async def _event_generator() -> AsyncGenerator[str, None]:
+        try:
+            while True:
+                if await request.is_disconnected():
+                    worker_task.cancel()
+                    break
+                try:
+                    item = await asyncio.wait_for(
+                        event_queue.get(), timeout=_STREAM_HEARTBEAT_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        worker_task.cancel()
+                        break
+                    yield ": keepalive\n\n"
+                    continue
+
+                if item is None:
+                    break
+                event_name, payload = item
+                yield _format_sse(event_name, payload)
+        finally:
+            if not worker_task.done():
+                worker_task.cancel()
+            try:
+                await worker_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
     return StreamingResponse(
         _event_generator(),

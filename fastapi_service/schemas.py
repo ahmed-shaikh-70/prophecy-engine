@@ -1,5 +1,41 @@
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from urllib.parse import urlsplit
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+MAX_QUERY_LEN = 2000
+MAX_REPORT_ID_LEN = 256
+MAX_CATEGORY_LEN = 100
+MAX_LEXEME_LEN = 200
+MAX_CHAT_QUESTION_LEN = 4000
+MAX_CHAT_TURN_LEN = 12000
+MAX_CONTEXT_SUMMARY_LEN = 8000
+MAX_CHAT_HISTORY_ITEMS = 20
+MAX_VERIFIED_CITATIONS = 40
+
+
+def _validate_optional_http_url(value: Optional[str]) -> Optional[str]:
+    """Validate that a non-empty URL string is a well-formed http or https URL."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if len(raw) > MAX_QUERY_LEN:
+        raise ValueError(f"URL exceeds maximum length of {MAX_QUERY_LEN} characters.")
+    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise ValueError("URL must not contain whitespace or control characters.")
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("URL scheme must be http or https.")
+    if not parsed.netloc or not parsed.hostname:
+        raise ValueError("URL must include a valid hostname.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL must not contain embedded userinfo credentials.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("URL contains an invalid port.") from exc
+    return raw
 
 
 class CrossLinguisticExpansion(BaseModel):
@@ -126,65 +162,104 @@ class VerifiedChatCitation(BaseModel):
     sourcePlatform: Optional[str] = Field(default=None, max_length=500)
 
 
+class FollowUpChatPart(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    type: str = Field(default="text", max_length=64)
+    text: Optional[str] = Field(default=None, max_length=MAX_CHAT_TURN_LEN)
+    sourceId: Optional[str] = Field(default=None, max_length=128)
+    url: Optional[str] = Field(default=None, max_length=MAX_QUERY_LEN)
+    title: Optional[str] = Field(default=None, max_length=500)
+
+
 class FollowUpChatTurn(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    id: Optional[str] = Field(default=None, max_length=128)
     role: str = Field(max_length=20, description="'user' or 'assistant'")
-    content: str = Field(default="", max_length=8000, description="Message content")
-    text: Optional[str] = Field(
-        default=None, max_length=8000, description="Optional alias for content"
+    content: Optional[str] = Field(
+        default="", max_length=MAX_CHAT_TURN_LEN, description="Message content"
     )
+    text: Optional[str] = Field(
+        default=None, max_length=MAX_CHAT_TURN_LEN, description="Optional alias for content"
+    )
+    parts: Optional[List[FollowUpChatPart]] = Field(
+        default=None,
+        max_length=50,
+        description="Optional AI SDK UIMessage parts list",
+    )
+
+    @model_validator(mode="after")
+    def validate_combined_parts_length(self) -> "FollowUpChatTurn":
+        if self.parts:
+            total_parts_len = sum(len(p.text or "") for p in self.parts)
+            if total_parts_len > MAX_CHAT_TURN_LEN:
+                raise ValueError(
+                    f"Combined parts text exceeds maximum length of {MAX_CHAT_TURN_LEN} characters."
+                )
+        return self
 
 
 class FollowUpChatRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    reportId: Optional[str] = Field(default=None, max_length=200)
-    report_id: Optional[str] = Field(default=None, max_length=200)
+    id: Optional[str] = Field(default=None, max_length=MAX_REPORT_ID_LEN)
+    reportId: Optional[str] = Field(default=None, max_length=MAX_REPORT_ID_LEN)
+    report_id: Optional[str] = Field(default=None, max_length=MAX_REPORT_ID_LEN)
     topic_or_claim: Optional[str] = Field(
         default="General Historical Inquiry",
-        max_length=1000,
+        max_length=MAX_QUERY_LEN,
         description="The active investigation query or topic",
     )
     topicOrClaim: Optional[str] = Field(
-        default=None, max_length=1000, description="CamelCase alias for topic_or_claim"
+        default=None, max_length=MAX_QUERY_LEN, description="CamelCase alias for topic_or_claim"
+    )
+    activeTopic: Optional[str] = Field(
+        default=None, max_length=MAX_QUERY_LEN, description="Active investigation topic label"
     )
     category: Optional[str] = Field(
         default="Occult History",
-        max_length=100,
+        max_length=MAX_CATEGORY_LEN,
         description="Disciplinary domain category",
     )
     question: Optional[str] = Field(
         default="",
-        max_length=4000,
+        max_length=MAX_CHAT_QUESTION_LEN,
         description="The user's specific follow-up question",
     )
     history: List[FollowUpChatTurn] = Field(
         default_factory=list,
-        max_length=50,
+        max_length=MAX_CHAT_HISTORY_ITEMS,
         description="Previous chat messages for personalized continuity",
     )
     messages: Optional[List[FollowUpChatTurn]] = Field(
-        default=None, max_length=50, description="Optional alias for history"
+        default=None,
+        max_length=MAX_CHAT_HISTORY_ITEMS,
+        description="Optional AI SDK UIMessage list alias for history",
+    )
+    turns: Optional[List[FollowUpChatTurn]] = Field(
+        default=None,
+        max_length=MAX_CHAT_HISTORY_ITEMS,
+        description="Optional alias for history",
     )
     context_summary: Optional[str] = Field(
         default=None,
-        max_length=8000,
+        max_length=MAX_CONTEXT_SUMMARY_LEN,
         description="Optional summary or verdict context from the active investigation",
     )
     contextSummary: Optional[str] = Field(
         default=None,
-        max_length=8000,
+        max_length=MAX_CONTEXT_SUMMARY_LEN,
         description="CamelCase alias for context_summary",
     )
     verifiedCitations: List[VerifiedChatCitation] = Field(
         default_factory=list,
-        max_length=32,
+        max_length=MAX_VERIFIED_CITATIONS,
         description="Verified citations from the active dossier or search briefing",
     )
     verified_citations: Optional[List[VerifiedChatCitation]] = Field(
         default=None,
-        max_length=32,
+        max_length=MAX_VERIFIED_CITATIONS,
         description="Snake-case alias for verifiedCitations",
     )
 
@@ -220,11 +295,14 @@ class FollowUpChatResponse(BaseModel):
 # ---- Fast Knowledge Briefing Models (/api/v1/search/briefing) ----
 
 
-class BriefingRequest(BaseModel):
+class SearchBriefingRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    query: str = Field(default="", max_length=1000)
-    category: str = Field(default="General Inquiry", max_length=100)
+    query: str = Field(default="", max_length=MAX_QUERY_LEN)
+    category: str = Field(default="General Inquiry", max_length=MAX_CATEGORY_LEN)
+
+
+BriefingRequest = SearchBriefingRequest
 
 
 class BriefingGoogleResult(BaseModel):
@@ -273,9 +351,9 @@ class NLIStanceBatchResponse(BaseModel):
 class EvaluateRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    claim: Optional[str] = Field(default=None, max_length=2000)
-    query: Optional[str] = Field(default=None, max_length=2000)
-    category: str = Field(default="Occult History", max_length=100)
+    claim: Optional[str] = Field(default=None, max_length=MAX_QUERY_LEN)
+    query: Optional[str] = Field(default=None, max_length=MAX_QUERY_LEN)
+    category: str = Field(default="Occult History", max_length=MAX_CATEGORY_LEN)
     run_rag: bool = True
 
 
@@ -340,13 +418,30 @@ class SourceCitationModel(BaseModel):
     translationNotes: Optional[str] = None
     stance: Literal["Supports", "Refutes", "Provides Context", "Debunked"]
     verificationStatus: Optional[
-        Literal["Verified Retrieved", "Unverified (Model Memory)", "Curated Archive"]
+        Literal[
+            "Verified Retrieved",
+            "Unverified (Model Memory)",
+            "Unverified Lead",
+            "Curated Archive",
+        ]
     ] = None
-    urlOrArchiveRef: Optional[str] = None
-    onlineSourceUrl: Optional[str] = None
+    quoteVerified: bool = False
+    urlOrArchiveRef: Optional[str] = Field(
+        default=None,
+        description="Verified http/https URL if retrieved, otherwise null",
+    )
+    onlineSourceUrl: Optional[str] = Field(
+        default=None,
+        description="Verified http/https URL if retrieved, otherwise null",
+    )
     sourcePlatform: Optional[str] = None
     methodologyOrProvenance: Optional[str] = None
     physicalLocationId: Optional[str] = None
+
+    @field_validator("urlOrArchiveRef", "onlineSourceUrl", mode="before")
+    @classmethod
+    def validate_optional_url(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_http_url(value)
 
 
 class PillarEvaluationModel(BaseModel):
@@ -355,6 +450,7 @@ class PillarEvaluationModel(BaseModel):
     evidenceStatus: str
     keyFindings: List[str]
     sources: List[SourceCitationModel]
+    unverifiedLeads: List[SourceCitationModel] = Field(default_factory=list)
 
 
 class FourPillarsModel(BaseModel):
@@ -434,10 +530,18 @@ class ProphecyReportLLMOutput(BaseModel):
 class LinguisticRootsRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    query: str = Field(min_length=2, max_length=1000)
-    lexeme: Optional[str] = Field(default=None, max_length=200)
+    query: str = Field(min_length=2, max_length=MAX_QUERY_LEN)
+    lexeme: Optional[str] = Field(default=None, max_length=MAX_LEXEME_LEN)
     stratum: Optional[str] = Field(default=None, max_length=50)
-    category: Optional[str] = Field(default="Occult History", max_length=100)
+    category: Optional[str] = Field(default="Occult History", max_length=MAX_CATEGORY_LEN)
+
+    @field_validator("query")
+    @classmethod
+    def validate_non_blank_query(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if len(cleaned) < 2:
+            raise ValueError("query must contain at least 2 non-whitespace characters.")
+        return cleaned
 
 
 class LinguisticRootItem(BaseModel):
