@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useRef } from 'react';
-import { X, ShieldAlert, Award, BookOpen } from 'lucide-react';
+import { Award, CheckCircle2, FileText, ShieldAlert, AlertTriangle, X } from 'lucide-react';
 
-interface HierarchyGuideModalProps {
+export interface HierarchyGuideModalProps {
   isOpen: boolean;
   onClose: () => void;
 }
@@ -112,10 +112,10 @@ export const HierarchyGuideModal: React.FC<HierarchyGuideModalProps> = ({ isOpen
               </div>
               <div>
                 <h3 id={headingId} className="font-display font-bold text-lg text-stone-100">
-                  Epistemological Framework &amp; Source Hierarchy
+                  Source Authority &amp; Grounding Guide
                 </h3>
                 <p className="text-xs text-stone-400 font-sans">
-                  The 4-tier evidentiary rules governing Prophecy Engine evaluations
+                  How Prophecy Engine separates source authority from code-verified grounding
                 </p>
               </div>
             </div>
@@ -124,81 +124,128 @@ export const HierarchyGuideModal: React.FC<HierarchyGuideModalProps> = ({ isOpen
               type="button"
               autoFocus
               onClick={requestClose}
-              className="text-stone-400 hover:text-stone-200 p-1.5 rounded-lg hover:bg-stone-800 transition-colors cursor-pointer"
+              className="text-stone-400 hover:text-stone-200 p-1.5 rounded-lg hover:bg-stone-800 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
               aria-label="Close modal"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
 
-          <div className="space-y-4 text-sm text-stone-300">
+          <div className="space-y-5 text-sm text-stone-300">
+            {/* Axis 1: Grounding Status */}
+            <div className="space-y-2.5">
+              <h4 className="font-serif font-bold text-stone-100 text-base">
+                1. Grounding Status (What the code verified)
+              </h4>
+              <p className="text-xs text-stone-400 leading-relaxed">
+                Every citation is independently checked against the live text retrieved during the
+                run. Quotation marks are only shown when a passage is verified verbatim against full
+                text.
+              </p>
+
+              <div className="space-y-2">
+                <div className="p-3 rounded-lg bg-stone-950/80 border-l-4 border-emerald-500 border-stone-800">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-400 mb-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Verified Direct Quote</span>
+                  </div>
+                  <p className="text-xs text-stone-400">
+                    Full text was retrieved and the quoted passage matched verbatim. Rendered as a
+                    quoted excerpt with its source URL.
+                  </p>
+                </div>
+
+                <div className="p-3 rounded-lg bg-stone-950/80 border-l-4 border-sky-500 border-stone-800">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-sky-400 mb-1">
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Grounded Summary (Abstract/Snippet Only)</span>
+                  </div>
+                  <p className="text-xs text-stone-400">
+                    A real record was retrieved via abstract, snippet, or metadata (no full text).
+                    Rendered as unquoted prose with its verified URL; pillars with only abstract
+                    sources are marked Preliminary.
+                  </p>
+                </div>
+
+                <div className="p-3 rounded-lg bg-stone-950/80 border-l-4 border-stone-600 border-stone-800">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-stone-300 mb-1">
+                    <AlertTriangle className="w-3.5 h-3.5 text-stone-400" />
+                    <span>Unverified Lead</span>
+                  </div>
+                  <p className="text-xs text-stone-400">
+                    Not verified against retrieved corpus text. Quarantined in a collapsed "Leads to
+                    check manually (not retrieved)" drawer with no quotation marks, no stance badge,
+                    and no confidence score contribution.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Axis 2: Source Authority */}
+            <div className="space-y-2.5">
+              <h4 className="font-serif font-bold text-stone-100 text-base">
+                2. Source Authority (Kind of source)
+              </h4>
+              <p className="text-xs text-stone-400 leading-relaxed">
+                Independent of grounding status, sources are categorized by evidentiary authority so
+                primary evidence and peer-reviewed research are never conflated with later folklore.
+              </p>
+
+              <div className="space-y-2">
+                <div className="p-3 rounded-lg bg-stone-950/80 border-l-4 border-emerald-500 border-stone-800">
+                  <span className="font-bold text-xs text-emerald-400 block mb-1">
+                    Primary / Peer-reviewed
+                  </span>
+                  <p className="text-xs text-stone-400">
+                    Peer-reviewed scientific papers, archaeological datasets, primary archival
+                    documents, critical editions, and canonical primary texts.
+                  </p>
+                </div>
+
+                <div className="p-3 rounded-lg bg-stone-950/80 border-l-4 border-sky-500 border-stone-800">
+                  <span className="font-bold text-xs text-sky-400 block mb-1">
+                    Classical / Secondary
+                  </span>
+                  <p className="text-xs text-stone-400">
+                    Classical commentaries, established scholarly reference works, encyclopedic
+                    syntheses, and academic monographs.
+                  </p>
+                </div>
+
+                <div className="p-3 rounded-lg bg-stone-950/80 border-l-4 border-amber-500 border-stone-800">
+                  <span className="font-bold text-xs text-amber-400 block mb-1">
+                    Historiography
+                  </span>
+                  <p className="text-xs text-stone-400">
+                    Later historical chronicles, secondary compilations, reception histories, and
+                    comparative textual surveys used to trace cultural transmission.
+                  </p>
+                </div>
+
+                <div className="p-3 rounded-lg bg-stone-950/80 border-l-4 border-rose-500 border-stone-800">
+                  <span className="font-bold text-xs text-rose-400 block mb-1">
+                    Tradition / Folklore
+                  </span>
+                  <p className="text-xs text-stone-400">
+                    Oral traditions, esoteric grimoires, popular folklore, and modern non-scholarly
+                    claims. Documented for cultural context, never treated as empirical proof.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Non-falsifiability note */}
             <div className="p-3.5 rounded-lg bg-stone-950/70 border border-stone-800 space-y-1.5">
               <div className="flex items-center gap-2 text-amber-400 font-semibold text-xs tracking-wider uppercase">
                 <ShieldAlert className="w-4 h-4 text-amber-400" />
-                Core Limitation: The Non-Falsifiability Rule
+                Non-Falsifiable &amp; Insufficient Evidence Policy
               </div>
               <p className="text-stone-300 leading-relaxed text-xs">
-                Prophecy Engine never outputs dogmatic "True/False" verdicts on metaphysical or non-falsifiable claims (e.g., the ontological existence of the soul, divine decrees, or heaven/hell). Such claims are strictly designated as{' '}
-                <span className="text-amber-300 font-medium font-mono">Unverifiable Metaphysical Claim</span>. The engine focuses exclusively on tracing the historical, philological, and cultural transmission of the concept across human civilization.
-              </p>
-            </div>
-
-            <h4 className="font-serif font-bold text-stone-100 text-base pt-1">
-              The Strict 4-Tier Source Hierarchy
-            </h4>
-            <p className="text-xs text-stone-400 leading-relaxed">
-              Evidence is evaluated under an asymmetric weighting protocol where higher tiers unconditionally supersede claims made in lower tiers.
-            </p>
-
-            <div className="space-y-2.5">
-              <div className="p-3 rounded-lg bg-stone-950/80 border-l-4 border-emerald-500 border-stone-800">
-                <div className="flex items-center justify-between text-xs mb-1">
-                  <span className="font-bold text-emerald-400">Tier 1: Primary Evidence &amp; Academic Consensus</span>
-                  <span className="font-mono text-emerald-400/80 font-medium">Weight: 100% Primary</span>
-                </div>
-                <p className="text-xs text-stone-400">
-                  Physical archaeological artifacts, deciphered cuneiform clay tablets (British Museum, Louvre), canonical codices (Aleppo Codex, early Qur'an mushafs), radiocarbon dating, and peer-reviewed journals (JSTOR, Nature, Science, Oxford University Press).
-                </p>
-              </div>
-
-              <div className="p-3 rounded-lg bg-stone-950/80 border-l-4 border-sky-500 border-stone-800">
-                <div className="flex items-center justify-between text-xs mb-1">
-                  <span className="font-bold text-sky-400">Tier 2: Classical Academic Commentaries &amp; Historiography</span>
-                  <span className="font-mono text-sky-400/80 font-medium">Weight: Contextual Exegesis</span>
-                </div>
-                <p className="text-xs text-stone-400">
-                  Classical historians and polymaths (Ibn Khaldun, Herodotus, Al-Biruni, Flavius Josephus), classical philological dictionaries (Lisan al-Arab, Gesenius Hebrew Lexicon), and peer-reviewed academic university presses.
-                </p>
-              </div>
-
-              <div className="p-3 rounded-lg bg-stone-950/80 border-l-4 border-amber-500 border-stone-800">
-                <div className="flex items-center justify-between text-xs mb-1">
-                  <span className="font-bold text-amber-400">Tier 3: Secondary Compilations &amp; Grimoire Traditions</span>
-                  <span className="font-mono text-amber-400/80 font-medium">Weight: Cultural Tracing Only</span>
-                </div>
-                <p className="text-xs text-stone-400">
-                  Medieval occult grimoires (Picatrix, Shams al-Ma'arif, Key of Solomon), apocryphal pseudepigrapha, and Renaissance Hermetica. Useful strictly for documenting the historical evolution of occult ideas, never for proving empirical factual claims.
-                </p>
-              </div>
-
-              <div className="p-3 rounded-lg bg-stone-950/80 border-l-4 border-rose-500 border-stone-800">
-                <div className="flex items-center justify-between text-xs mb-1">
-                  <span className="font-bold text-rose-400">Tier 4: Modern Unverified Folklore &amp; Internet Claims</span>
-                  <span className="font-mono text-rose-400/80 font-medium">Weight: Disregarded / Debunked</span>
-                </div>
-                <p className="text-xs text-stone-400">
-                  Uncited internet blogs, modern conspiracy literature, commercialized new-age books, and out-of-context quotes. Strictly barred from overriding or mitigating verified primary and academic evidence.
-                </p>
-              </div>
-            </div>
-
-            <div className="p-3.5 rounded-lg bg-stone-950/70 border border-stone-800 space-y-1">
-              <div className="flex items-center gap-2 text-stone-300 font-semibold text-xs">
-                <BookOpen className="w-4 h-4 text-amber-400" />
-                Context Preservation &amp; Anti-Hallucination Mandate
-              </div>
-              <p className="text-stone-400 text-xs leading-relaxed">
-                Every primary source citation in Prophecy Engine requires an inspection of surrounding verses or text, historical setting of the author/scribe, and explicit catalog identification (e.g., British Museum tablet number, museum accession, or academic DOI).
+                When a claim is non-falsifiable or when retrieval returns no relevant evidence for a
+                lens, Prophecy Engine marks the lens as{' '}
+                <span className="text-amber-300 font-mono">Insufficient Evidence</span> or{' '}
+                <span className="text-stone-200 font-mono">Not Applicable</span> with no fabricated
+                percentage score.
               </p>
             </div>
           </div>
@@ -207,9 +254,9 @@ export const HierarchyGuideModal: React.FC<HierarchyGuideModalProps> = ({ isOpen
             <button
               type="button"
               onClick={requestClose}
-              className="px-4 py-2 text-xs font-semibold uppercase tracking-wider text-stone-200 bg-stone-800 hover:bg-stone-700 rounded-lg transition-colors border border-stone-700 cursor-pointer"
+              className="px-4 py-2 text-xs font-semibold uppercase tracking-wider text-stone-200 bg-stone-800 hover:bg-stone-700 rounded-lg transition-colors border border-stone-700 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
             >
-              Acknowledge &amp; Close
+              Close Guide
             </button>
           </div>
         </div>

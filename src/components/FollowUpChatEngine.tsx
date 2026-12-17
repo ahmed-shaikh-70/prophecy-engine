@@ -15,7 +15,7 @@ import {
   BookOpen,
   Square,
 } from 'lucide-react';
-import {
+import type {
   ChatSession,
   ClaimCategory,
   FollowUpChatMessage,
@@ -38,7 +38,8 @@ import { SafeMarkdown } from './SafeMarkdown';
 export interface FollowUpChatEngineProps {
   reportId: string;
   activeTopic: string;
-  category: ClaimCategory;
+  category: ClaimCategory | (string & {});
+  mode?: 'search' | 'dossier';
   contextSummary?: string;
   verifiedCitations?: VerifiedChatCitation[];
   activeSession: ChatSession;
@@ -84,6 +85,24 @@ function extractMessageText(message: UIMessage): string {
     .join('');
 }
 
+function describeCitationNote(citation?: VerifiedChatCitation): string {
+  if (!citation) return '';
+  if (citation.groundingTier === 'Verified Direct Quote') {
+    return citation.pillar
+      ? `Verified direct quote (${citation.pillar}).`
+      : 'Verified direct quote from retrieved full text.';
+  }
+  if (citation.groundingTier === 'Grounded Summary (Abstract/Snippet Only)') {
+    return citation.pillar
+      ? `Grounded summary from retrieved abstract/snippet (${citation.pillar}).`
+      : 'Grounded summary from retrieved abstract or snippet.';
+  }
+  if (citation.pillar) {
+    return `Cited from ${citation.pillar} sources.`;
+  }
+  return '';
+}
+
 function extractMessageSources(
   message: UIMessage,
   persistedMessage?: FollowUpChatMessage,
@@ -108,16 +127,14 @@ function extractMessageSources(
         matchedCitation?.sourcePlatform ||
         matchedCitation?.work ||
         matchedCitation?.authorOrSource ||
-        'Verified Source'
+        'Retrieved Source'
       ).trim();
 
       fromParts.push({
         title: (part.title || matchedCitation?.title || sourceName).trim(),
         url: safeUrl,
         sourceName,
-        interpretationNote: matchedCitation?.pillar
-          ? `Cited from ${matchedCitation.pillar} investigation dossier.`
-          : '',
+        interpretationNote: describeCitationNote(matchedCitation),
       });
     }
   }
@@ -162,6 +179,8 @@ function boundVerifiedCitations(
     ...(c.pillar ? { pillar: clampText(c.pillar, 120) } : {}),
     ...(c.tierLabel ? { tierLabel: clampText(c.tierLabel, 120) } : {}),
     ...(c.stance ? { stance: clampText(c.stance, 120) } : {}),
+    ...(c.groundingTier ? { groundingTier: c.groundingTier } : {}),
+    ...(c.contentGranularity ? { contentGranularity: c.contentGranularity } : {}),
     ...(c.excerpt ? { excerpt: clampText(c.excerpt, 2000) } : {}),
     ...(c.url ? { url: clampText(c.url, 2000) } : {}),
     ...(c.sourcePlatform ? { sourcePlatform: clampText(c.sourcePlatform, 500) } : {}),
@@ -172,6 +191,7 @@ const FollowUpChatThread: React.FC<FollowUpChatEngineProps> = ({
   reportId,
   activeTopic,
   category,
+  mode = 'dossier',
   contextSummary,
   verifiedCitations,
   activeSession,
@@ -309,14 +329,12 @@ const FollowUpChatThread: React.FC<FollowUpChatEngineProps> = ({
   const isLoading = status === 'submitted' || status === 'streaming';
   const displayedError = localError || streamError?.message || null;
 
-  // Stop any active stream on unmount (e.g., session switch or view unmount)
   useEffect(() => {
     return () => {
       void stop();
     };
   }, [stop]);
 
-  // Keep UI messages cleared if parent cleared this thread externally (e.g. drawer Reset All)
   useEffect(() => {
     if (activeSession.messages.length === 0 && uiMessages.length > 0 && status === 'ready') {
       syncedAssistantIdsRef.current.clear();
@@ -330,12 +348,21 @@ const FollowUpChatThread: React.FC<FollowUpChatEngineProps> = ({
     }
   }, [uiMessages.length, isLoading]);
 
-  const suggestedPrompts = [
-    `What exactly is the historical origin of "${activeTopic.slice(0, 45)}${activeTopic.length > 45 ? '...' : ''}"?`,
-    'How do classical scriptural commentaries interpret this compared to modern historians?',
-    'Where are the primary manuscripts or physical artifacts located today?',
-    'What are the strongest academic counterarguments or esoteric interpretations?',
-  ];
+  const shortTopic = `${activeTopic.slice(0, 45)}${activeTopic.length > 45 ? '...' : ''}`;
+  const suggestedPrompts =
+    mode === 'search'
+      ? [
+          `Can you summarize the key evidence behind "${shortTopic}"?`,
+          'Which retrieved source provides the strongest primary detail here?',
+          'What are the main open questions or caveats in these sources?',
+          'Can you explain the technical or historical background more simply?',
+        ]
+      : [
+          `What is the earliest historical evidence for "${shortTopic}"?`,
+          'Where do the four lenses agree or disagree on this claim?',
+          'Which citations are verified direct quotes versus abstract summaries?',
+          'What are the strongest academic counterarguments or open questions?',
+        ];
 
   const handleSendQuestion = async (questionText?: string) => {
     const q = clampText((questionText ?? inputQuestion).trim(), MAX_CHAT_QUESTION_LEN);
@@ -391,7 +418,7 @@ const FollowUpChatThread: React.FC<FollowUpChatEngineProps> = ({
           <div className="flex items-center gap-2 flex-wrap">
             <span className="px-2 py-0.5 rounded bg-amber-950/80 border border-amber-700/60 text-[10px] font-mono uppercase tracking-widest text-amber-300 flex items-center gap-1.5">
               <MessageSquare className="w-3 h-3 text-amber-400" />
-              Interactive Follow-Up Chat Engine
+              Follow-Up Chat
             </span>
             <span className="px-2 py-0.5 rounded bg-stone-950 border border-stone-800 text-[10px] font-mono text-stone-300 max-w-[220px] truncate">
               {activeSession.title}
@@ -403,10 +430,10 @@ const FollowUpChatThread: React.FC<FollowUpChatEngineProps> = ({
             )}
           </div>
           <h3 className="font-serif font-bold text-lg sm:text-xl text-stone-100">
-            Ask Personalized Follow-Up Questions
+            Ask Follow-Up Questions
           </h3>
           <p className="text-xs text-stone-400 font-sans">
-            Continue exploring <span className="text-amber-300 font-medium">"{activeTopic}"</span> across saved threads.
+            Continue exploring <span className="text-amber-300 font-medium">&ldquo;{activeTopic}&rdquo;</span> using the retrieved sources.
           </p>
         </div>
 
@@ -447,7 +474,7 @@ const FollowUpChatThread: React.FC<FollowUpChatEngineProps> = ({
       <div className="px-5 py-3 bg-stone-950/60 border-b border-stone-800/80 flex items-center gap-2 overflow-x-auto">
         <span className="text-[11px] font-mono text-stone-400 uppercase tracking-wider flex items-center gap-1 shrink-0">
           <Compass className="w-3.5 h-3.5 text-amber-400" />
-          Deep-Dive Prompts:
+          Follow-Up Prompts:
         </span>
         {suggestedPrompts.map((promptText, idx) => (
           <button
@@ -468,10 +495,11 @@ const FollowUpChatThread: React.FC<FollowUpChatEngineProps> = ({
           <div className="py-6 text-center space-y-2 text-stone-400">
             <Sparkles className="w-6 h-6 text-amber-400/80 mx-auto" />
             <p className="text-sm font-sans text-stone-300">
-              Ask any specific or personalized question about this inquiry below.
+              Ask a follow-up question about this investigation below.
             </p>
             <p className="text-xs text-stone-500 max-w-xl mx-auto">
-              Every turn streams directly from server-verified investigation context and conversation history, and all threads persist across sessions in the History Drawer.
+              Responses stream from server-registered citations and active context, and threads are
+              saved in the History Drawer.
             </p>
           </div>
         ) : (
@@ -516,7 +544,7 @@ const FollowUpChatThread: React.FC<FollowUpChatEngineProps> = ({
                       <div className="pt-3 border-t border-stone-800/90 space-y-2">
                         <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-emerald-400">
                           <BookOpen className="w-3 h-3" />
-                          <span>Verified Sources</span>
+                          <span>Cited Sources</span>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                           {sources.map((src, idx) => {
@@ -584,7 +612,7 @@ const FollowUpChatThread: React.FC<FollowUpChatEngineProps> = ({
               <span>
                 {status === 'streaming'
                   ? 'Streaming grounded response...'
-                  : 'Synthesizing conversational response from investigation context...'}
+                  : 'Synthesizing follow-up response from retrieved sources...'}
               </span>
             </div>
             <button
@@ -624,7 +652,7 @@ const FollowUpChatThread: React.FC<FollowUpChatEngineProps> = ({
             onKeyDown={handleKeyDown}
             disabled={isLoading}
             aria-label="Follow-up question"
-            placeholder={`Ask a specific follow-up question about "${activeTopic.slice(0, 40)}${activeTopic.length > 40 ? '...' : ''}"...`}
+            placeholder={`Ask a follow-up question about "${activeTopic.slice(0, 40)}${activeTopic.length > 40 ? '...' : ''}"...`}
             className="w-full px-4 py-3 rounded-lg bg-stone-900 border border-stone-700 focus:border-amber-500 focus:outline-none text-sm text-stone-100 placeholder-stone-500 font-sans"
           />
         </div>

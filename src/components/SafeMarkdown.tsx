@@ -4,12 +4,24 @@ import { sanitizeHttpUrl } from '../utils/sanitizeUrl';
 interface SafeMarkdownProps {
   content: string;
   className?: string;
+  /** Optional handler invoked when an inline `[n]` citation chip is clicked. */
+  onCitationClick?: (citationNumber: number) => void;
+  /** Maximum valid 1-based citation index; numbers outside 1..citationCount stay plain text. */
+  citationCount?: number;
+  /** Optional anchor href prefix (e.g. `#source-`) so `[n]` renders as an in-page link. */
+  citationHrefPrefix?: string;
+}
+
+export interface InlineTokenizeOptions {
+  enableCitations?: boolean;
+  citationCount?: number;
 }
 
 export type InlineToken =
   | { type: 'text'; text: string }
   | { type: 'code'; text: string }
   | { type: 'link'; label: string; url: string }
+  | { type: 'citation'; index: number }
   | { type: 'bold'; content: string }
   | { type: 'italic'; content: string };
 
@@ -171,14 +183,51 @@ function findClosingItalic(text: string, openIdx: number): { closeIdx: number; e
   return { closeIdx: -1, exhausted: true };
 }
 
+function tryParseCitationAt(
+  text: string,
+  start: number,
+  citationCount?: number
+): { index: number; endIndex: number } | null {
+  let j = start + 1;
+  let digits = 0;
+  while (j < text.length && digits < 3) {
+    const code = text.charCodeAt(j);
+    if (code >= 48 && code <= 57) {
+      digits += 1;
+      j += 1;
+    } else {
+      break;
+    }
+  }
+  if (digits === 0 || j >= text.length || text[j] !== ']') {
+    return null;
+  }
+  if (j + 1 < text.length && text[j + 1] === '(') {
+    return null;
+  }
+  const index = Number(text.slice(start + 1, j));
+  if (!Number.isInteger(index) || index < 1) {
+    return null;
+  }
+  if (citationCount !== undefined && index > citationCount) {
+    return null;
+  }
+  return { index, endIndex: j + 1 };
+}
+
 /**
  * Linear O(n) inline Markdown tokenizer with zero backtracking regexes.
  * Protects Semitic/Indo-European proto-forms (*baʿl, *ʾil, *k-t-b) from false italic spans.
  */
-export function tokenizeInlineMarkdown(text: string): InlineToken[] {
+export function tokenizeInlineMarkdown(
+  text: string,
+  options?: InlineTokenizeOptions
+): InlineToken[] {
   const tokens: InlineToken[] = [];
   if (!text) return tokens;
 
+  const enableCitations = Boolean(options?.enableCitations);
+  const citationCount = options?.citationCount;
   const lastCloseParenIdx = text.lastIndexOf(')');
   let noBoldAfter = text.length;
   let noItalicAfter = text.length;
@@ -207,14 +256,26 @@ export function tokenizeInlineMarkdown(text: string): InlineToken[] {
       continue;
     }
 
-    if (ch === '[' && lastCloseParenIdx > i) {
-      const link = tryParseLinkAt(text, i, lastCloseParenIdx);
-      if (link) {
-        flushText(i);
-        tokens.push({ type: 'link', label: link.label, url: link.url });
-        i = link.endIndex;
-        textStart = i;
-        continue;
+    if (ch === '[') {
+      if (lastCloseParenIdx > i) {
+        const link = tryParseLinkAt(text, i, lastCloseParenIdx);
+        if (link) {
+          flushText(i);
+          tokens.push({ type: 'link', label: link.label, url: link.url });
+          i = link.endIndex;
+          textStart = i;
+          continue;
+        }
+      }
+      if (enableCitations) {
+        const citation = tryParseCitationAt(text, i, citationCount);
+        if (citation) {
+          flushText(i);
+          tokens.push({ type: 'citation', index: citation.index });
+          i = citation.endIndex;
+          textStart = i;
+          continue;
+        }
       }
       i += 1;
       continue;
@@ -261,12 +322,33 @@ export function tokenizeInlineMarkdown(text: string): InlineToken[] {
   return tokens;
 }
 
-function renderInline(text: string, keyPrefix: string, depth = 0): React.ReactNode[] {
+interface CitationRenderConfig {
+  enableCitations: boolean;
+  citationCount?: number;
+  safeFragmentPrefix?: string;
+  onCitationClick?: (citationNumber: number) => void;
+}
+
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  depth = 0,
+  citationConfig?: CitationRenderConfig
+): React.ReactNode[] {
   if (depth > 8 || !text) {
     return text ? [text] : [];
   }
 
-  const tokens = tokenizeInlineMarkdown(text);
+  const tokens = tokenizeInlineMarkdown(
+    text,
+    citationConfig?.enableCitations
+      ? { enableCitations: true, citationCount: citationConfig.citationCount }
+      : undefined
+  );
+  const noNestedCitations: CitationRenderConfig | undefined = citationConfig
+    ? { ...citationConfig, enableCitations: false }
+    : undefined;
+
   return tokens.map((token, tokenIdx) => {
     const key = `${keyPrefix}-${tokenIdx}`;
     switch (token.type) {
@@ -281,6 +363,41 @@ function renderInline(text: string, keyPrefix: string, depth = 0): React.ReactNo
             {token.text}
           </code>
         );
+      case 'citation': {
+        const chipClass =
+          'inline-flex items-center justify-center align-baseline mx-0.5 px-1.5 py-0.2 rounded bg-amber-950/70 hover:bg-amber-900/80 text-amber-300 hover:text-amber-200 border border-amber-700/60 font-mono text-[11px] font-semibold no-underline transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400';
+        const prefix = citationConfig?.safeFragmentPrefix;
+        const onClick = citationConfig?.onCitationClick;
+        if (prefix) {
+          return (
+            <a
+              key={key}
+              href={`${prefix}${token.index}`}
+              aria-label={`Jump to source ${token.index}`}
+              onClick={(e) => {
+                if (onClick) {
+                  e.preventDefault();
+                  onClick(token.index);
+                }
+              }}
+              className={chipClass}
+            >
+              [{token.index}]
+            </a>
+          );
+        }
+        return (
+          <button
+            key={key}
+            type="button"
+            aria-label={`Jump to source ${token.index}`}
+            onClick={() => onClick?.(token.index)}
+            className={chipClass}
+          >
+            [{token.index}]
+          </button>
+        );
+      }
       case 'link': {
         const safeHref = sanitizeHttpUrl(token.url);
         if (safeHref) {
@@ -292,26 +409,26 @@ function renderInline(text: string, keyPrefix: string, depth = 0): React.ReactNo
               rel="noopener noreferrer"
               className="text-amber-300 hover:text-amber-200 underline decoration-amber-600/70 underline-offset-2 transition-colors"
             >
-              {renderInline(token.label, `${key}-lnk`, depth + 1)}
+              {renderInline(token.label, `${key}-lnk`, depth + 1, noNestedCitations)}
             </a>
           );
         }
         return (
           <span key={key} className="text-stone-300">
-            {renderInline(token.label, `${key}-txt`, depth + 1)}
+            {renderInline(token.label, `${key}-txt`, depth + 1, noNestedCitations)}
           </span>
         );
       }
       case 'bold':
         return (
           <strong key={key} className="font-semibold text-stone-100">
-            {renderInline(token.content, `${key}-b`, depth + 1)}
+            {renderInline(token.content, `${key}-b`, depth + 1, citationConfig)}
           </strong>
         );
       case 'italic':
         return (
           <em key={key} className="italic text-stone-200">
-            {renderInline(token.content, `${key}-i`, depth + 1)}
+            {renderInline(token.content, `${key}-i`, depth + 1, citationConfig)}
           </em>
         );
     }
@@ -336,9 +453,28 @@ function isBlockBoundary(line: string): boolean {
 
 /**
  * Pure-React lightweight Markdown renderer without dangerouslySetInnerHTML.
- * Supports #, ##, ### headings, blockquotes, ordered/unordered lists, code, bold, italic, and sanitized http(s) links.
+ * Supports #, ##, ### headings, blockquotes, ordered/unordered lists, code, bold, italic,
+ * sanitized http(s) links, and optional inline [n] citation chips.
  */
-export const SafeMarkdown: React.FC<SafeMarkdownProps> = ({ content, className }) => {
+export const SafeMarkdown: React.FC<SafeMarkdownProps> = ({
+  content,
+  className,
+  onCitationClick,
+  citationCount,
+  citationHrefPrefix,
+}) => {
+  const safeFragmentPrefix =
+    citationHrefPrefix && citationHrefPrefix.startsWith('#') ? citationHrefPrefix : undefined;
+  const citationConfig: CitationRenderConfig | undefined =
+    onCitationClick || safeFragmentPrefix || (citationCount !== undefined && citationCount > 0)
+      ? {
+          enableCitations: true,
+          citationCount,
+          safeFragmentPrefix,
+          onCitationClick,
+        }
+      : undefined;
+
   const lines = (content || '').replace(/\r\n?/g, '\n').split('\n');
   const blocks: React.ReactNode[] = [];
   let i = 0;
@@ -381,19 +517,19 @@ export const SafeMarkdown: React.FC<SafeMarkdownProps> = ({ content, className }
       if (level === 1) {
         blocks.push(
           <h1 key={key} className="font-serif font-bold text-lg sm:text-xl text-stone-100 mt-2">
-            {renderInline(text, key)}
+            {renderInline(text, key, 0, citationConfig)}
           </h1>
         );
       } else if (level === 2) {
         blocks.push(
           <h2 key={key} className="font-serif font-bold text-base sm:text-lg text-amber-200 mt-2">
-            {renderInline(text, key)}
+            {renderInline(text, key, 0, citationConfig)}
           </h2>
         );
       } else {
         blocks.push(
           <h3 key={key} className="font-serif font-bold text-sm sm:text-base text-amber-300 mt-1.5">
-            {renderInline(text, key)}
+            {renderInline(text, key, 0, citationConfig)}
           </h3>
         );
       }
@@ -417,7 +553,7 @@ export const SafeMarkdown: React.FC<SafeMarkdownProps> = ({ content, className }
         >
           {quoteLines.map((qLine, qIdx) => (
             <p key={`${key}-${qIdx}`} className="leading-relaxed">
-              {renderInline(qLine, `${key}-${qIdx}`)}
+              {renderInline(qLine, `${key}-${qIdx}`, 0, citationConfig)}
             </p>
           ))}
         </blockquote>
@@ -438,7 +574,7 @@ export const SafeMarkdown: React.FC<SafeMarkdownProps> = ({ content, className }
         <ul key={key} className="list-disc pl-5 space-y-1 text-stone-200">
           {items.map((item, itemIdx) => (
             <li key={`${key}-${itemIdx}`} className="leading-relaxed">
-              {renderInline(item, `${key}-${itemIdx}`)}
+              {renderInline(item, `${key}-${itemIdx}`, 0, citationConfig)}
             </li>
           ))}
         </ul>
@@ -459,7 +595,7 @@ export const SafeMarkdown: React.FC<SafeMarkdownProps> = ({ content, className }
         <ol key={key} className="list-decimal pl-5 space-y-1 text-stone-200">
           {items.map((item, itemIdx) => (
             <li key={`${key}-${itemIdx}`} className="leading-relaxed">
-              {renderInline(item, `${key}-${itemIdx}`)}
+              {renderInline(item, `${key}-${itemIdx}`, 0, citationConfig)}
             </li>
           ))}
         </ol>
@@ -478,7 +614,7 @@ export const SafeMarkdown: React.FC<SafeMarkdownProps> = ({ content, className }
         {paraLines.map((pLine, pIdx) => (
           <React.Fragment key={`${key}-${pIdx}`}>
             {pIdx > 0 && <br />}
-            {renderInline(pLine, `${key}-${pIdx}`)}
+            {renderInline(pLine, `${key}-${pIdx}`, 0, citationConfig)}
           </React.Fragment>
         ))}
       </p>

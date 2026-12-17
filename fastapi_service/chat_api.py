@@ -4,20 +4,24 @@ import logging
 import re
 import uuid
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from google.genai import types
 
+from . import llm_gateway
 from .citation_registry import (
     get_report_context_summary,
     get_report_verified_citations,
     is_citation_url_owned,
 )
-from .config import get_genai_client, get_model_chain, log_gemini_usage, with_retry
-from .grounding import tokenize_unicode
-from .rate_limit import limiter
+from .grounding import (
+    TIER_UNVERIFIED_LEAD,
+    normalize_url,
+    sanitize_http_url,
+    tokenize_unicode,
+)
+from .llm_gateway import LLMGatewayError
 from .schemas import (
     MAX_CATEGORY_LEN,
     MAX_CHAT_QUESTION_LEN,
@@ -34,23 +38,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-_CHAT_MAX_OUTPUT_TOKENS = 2048
-_STREAM_DONE_SENTINEL = object()
-
-
-def _is_safe_http_url(url: Optional[str]) -> bool:
-    raw = (url or "").strip()
-    if not raw:
-        return False
-    try:
-        parsed = urlsplit(raw)
-    except ValueError:
-        return False
-    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
-
-
-def _normalize_url(url: Optional[str]) -> str:
-    return (url or "").strip().rstrip("/").lower()
+_CHAT_MAX_OUTPUT_TOKENS = 4096
 
 
 def _sanitize_inline_text(value: Optional[str], max_len: int) -> str:
@@ -109,16 +97,24 @@ def _normalize_turns(
     return normalized
 
 
+def _is_acceptable_chat_citation(cit: VerifiedChatCitation) -> bool:
+    """Accept Tier 1, Tier 2, and registered free-adapter citations; exclude Unverified Leads."""
+    if cit.groundingTier == TIER_UNVERIFIED_LEAD:
+        return False
+    return True
+
+
 def _resolve_authoritative_citations(
     report_id: Optional[str],
     client_citations: List[VerifiedChatCitation],
 ) -> List[VerifiedChatCitation]:
     """
-    Resolve strictly owned verified citations for `report_id`:
-    - Load server-side verified citations from `citation_registry.get_report_verified_citations`.
+    Resolve strictly owned Tier 1 / Tier 2 citations for `report_id`:
+    - Load server-side registered citations from `citation_registry.get_report_verified_citations`.
     - For client-supplied citations, verify `is_citation_url_owned(report_id, url)`.
-      If a client citation fails ownership (or report_id is unregistered), DROP THE ENTIRE CITATION!
-    - Prefer server-side metadata for any URL already present server-side so client tampering cannot alter excerpts/titles.
+      If a client citation fails ownership (or `report_id` is unregistered), drop the entire citation.
+    - Prefer server-side metadata for any URL already present server-side so client tampering
+      cannot inject prompt instructions via titles or excerpts.
     """
     if not report_id:
         return []
@@ -131,30 +127,30 @@ def _resolve_authoritative_citations(
             cit = VerifiedChatCitation.model_validate(raw_cit)
         except Exception:
             continue
-        url = (cit.url or "").strip()
-        if not _is_safe_http_url(url) or not is_citation_url_owned(report_id, url):
+        if not _is_acceptable_chat_citation(cit):
             continue
-        nu = _normalize_url(url)
-        if nu in seen_urls:
+        safe_url = sanitize_http_url(cit.url)
+        if not safe_url or not is_citation_url_owned(report_id, safe_url):
+            continue
+        nu = normalize_url(safe_url)
+        if not nu or nu in seen_urls:
             continue
         seen_urls.add(nu)
-        resolved.append(cit.model_copy(update={"url": url}))
+        resolved.append(cit.model_copy(update={"url": safe_url}))
         if len(resolved) >= MAX_VERIFIED_CITATIONS:
             return resolved
 
     for cit in client_citations[:MAX_VERIFIED_CITATIONS]:
-        cit_url = (cit.url or "").strip()
-        if (
-            not cit_url
-            or not _is_safe_http_url(cit_url)
-            or not is_citation_url_owned(report_id, cit_url)
-        ):
+        if not _is_acceptable_chat_citation(cit):
             continue
-        nu = _normalize_url(cit_url)
-        if nu in seen_urls:
+        safe_url = sanitize_http_url(cit.url)
+        if not safe_url or not is_citation_url_owned(report_id, safe_url):
+            continue
+        nu = normalize_url(safe_url)
+        if not nu or nu in seen_urls:
             continue
         seen_urls.add(nu)
-        resolved.append(cit.model_copy(update={"url": cit_url}))
+        resolved.append(cit.model_copy(update={"url": safe_url}))
         if len(resolved) >= MAX_VERIFIED_CITATIONS:
             break
 
@@ -163,7 +159,7 @@ def _resolve_authoritative_citations(
 
 def _format_citation_block(citations: List[VerifiedChatCitation]) -> str:
     lines: List[str] = []
-    for idx, c in enumerate(citations):
+    for idx, c in enumerate(citations, 1):
         title = _sanitize_inline_text(c.title or "Untitled Source", 300)
         parts = [f"[{idx}] {title}"]
         if c.authorOrSource:
@@ -171,9 +167,13 @@ def _format_citation_block(citations: List[VerifiedChatCitation]) -> str:
         if c.work:
             parts.append(f"Work: {_sanitize_inline_text(c.work, 200)}")
         if c.yearOrEra:
-            parts.append(f"Era: {_sanitize_inline_text(c.yearOrEra, 100)}")
+            parts.append(f"Year/Era: {_sanitize_inline_text(c.yearOrEra, 100)}")
+        if c.groundingTier:
+            parts.append(f"Grounding: {_sanitize_inline_text(c.groundingTier, 80)}")
+        if c.contentGranularity:
+            parts.append(f"Granularity: {_sanitize_inline_text(c.contentGranularity, 40)}")
         if c.excerpt:
-            parts.append(f"Excerpt: {_sanitize_inline_text(c.excerpt, 260)}")
+            parts.append(f"Excerpt: {_sanitize_inline_text(c.excerpt, 280)}")
         if c.url:
             parts.append(f"URL: {c.url.strip()}")
         lines.append(" | ".join(parts))
@@ -191,8 +191,8 @@ def _select_relevant_source_citations(
     answer_tokens = set(tokenize_unicode(answer_text))
     scored: List[Tuple[int, int, VerifiedChatCitation]] = []
     for idx, cit in enumerate(citations):
-        url = (cit.url or "").strip()
-        if not _is_safe_http_url(url) or not is_citation_url_owned(report_id, url):
+        safe_url = sanitize_http_url(cit.url)
+        if not safe_url or not is_citation_url_owned(report_id, safe_url):
             continue
         cit_tokens = set(
             tokenize_unicode(
@@ -200,65 +200,29 @@ def _select_relevant_source_citations(
             )
         )
         overlap = len(answer_tokens & cit_tokens) if answer_tokens else 0
-        scored.append((overlap, -idx, cit))
+        scored.append((overlap, -idx, cit.model_copy(update={"url": safe_url})))
 
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [item[2] for item in scored[:limit]]
 
 
-def _build_stream_iterator(
-    client: Any,
-    model_name: str,
-    contents: List[types.Content],
-    config: types.GenerateContentConfig,
-):
-    if hasattr(client.models, "generate_content_stream"):
-        return (
-            True,
-            with_retry(
-                lambda: client.models.generate_content_stream(
-                    model=model_name,
-                    contents=contents,
-                    config=config,
-                ),
-                attempts=2,
-                base_delay=0.5,
-            ),
-        )
-    resp = with_retry(
-        lambda: client.models.generate_content(
-            model=model_name,
-            contents=contents,
-            config=config,
-        ),
-        attempts=2,
-        base_delay=0.5,
-    )
-    return False, resp
-
-
 @router.post("/api/v1/chat")
-@limiter.limit("20/minute")
 async def followup_chat_endpoint(request: Request, req: FollowUpChatRequest):
     """
     AI SDK UI Message Stream v1 SSE Follow-Up Chat endpoint.
-    - Enforces server-side prompt-injection protection via citation_registry.
-    - Streams plain markdown prose tokens (text-start/text-delta/text-end) + owned source-url frames.
-    - Uses get_model_chain(prefer_reasoning=False) (Flash only, no Pro fallback) with token usage logging.
+    - Enforces server-side prompt-injection protection via citation_registry (accepts Tier 1 & Tier 2).
+    - Handles unknown/missing report IDs gracefully without requiring curated dossiers.
+    - Streams clean markdown prose via `llm_gateway.stream_text(role="fast")` with full model failover.
     """
-    client = get_genai_client()
-    if client is None:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not set.")
-
     topic = (
         _sanitize_inline_text(
             req.activeTopic or req.topicOrClaim or req.topic_or_claim,
             MAX_QUERY_LEN,
         )
-        or "General Historical Inquiry"
+        or "General Inquiry"
     )
     category = (
-        _sanitize_inline_text(req.category, MAX_CATEGORY_LEN) or "Occult History"
+        _sanitize_inline_text(req.category, MAX_CATEGORY_LEN) or "All Categories"
     )
     raw_turns = req.messages or req.turns or req.history
     user_question = (req.question or "").strip()[:MAX_CHAT_QUESTION_LEN]
@@ -299,7 +263,7 @@ async def followup_chat_endpoint(request: Request, req: FollowUpChatRequest):
         if report_id
         else None
     )
-    # Never trust unvalidated raw client contextSummary when reportId is unregistered server-side
+    # Never trust unvalidated raw client contextSummary when reportId is unregistered server-side.
     authoritative_context = (
         _sanitize_inline_text(server_summary, MAX_CONTEXT_SUMMARY_LEN)
         if server_summary
@@ -314,7 +278,7 @@ async def followup_chat_endpoint(request: Request, req: FollowUpChatRequest):
     instruction_parts = [
         f'You are a knowledgeable, conversational research assistant helping the user explore "{topic}" ({category}).',
         (
-            f"Authoritative background context from the verified investigation: {authoritative_context}"
+            f"Authoritative background context from the active investigation: {authoritative_context}"
             if authoritative_context
             else ""
         ),
@@ -324,19 +288,48 @@ async def followup_chat_endpoint(request: Request, req: FollowUpChatRequest):
     if citations:
         instruction_parts.extend(
             [
-                "VERIFIED CITATIONS FROM THE ACTIVE INVESTIGATION:",
+                "GROUNDED CITATIONS FROM THE ACTIVE INVESTIGATION:",
                 _format_citation_block(citations),
-                "Ground your answer in the verified citations above where relevant. NEVER invent URLs or cite unverified external sources.",
+                "Ground your answer in the citations above where relevant. Distinguish clearly between verbatim full-text quotes and abstract/snippet summaries. NEVER invent URLs or fabricate quotes.",
             ]
+        )
+    else:
+        instruction_parts.append(
+            "No verified source citations are attached to this chat session; answer clearly and honestly, and NEVER invent URLs or claim you read retrieved sources."
         )
 
     system_instruction = "\n".join(filter(None, instruction_parts))
-    model_name = get_model_chain(prefer_reasoning=False)[0]
-    gen_config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
-        temperature=0.5,
+
+    # Open stream via llm_gateway (fast role + full failover chain) and pre-flight first chunk
+    # so missing API keys or unavailable models return consistent sanitized HTTP 503/502 errors.
+    stream_iter = llm_gateway.stream_text(
+        role="fast",
+        prompt=contents,
         max_output_tokens=_CHAT_MAX_OUTPUT_TOKENS,
+        endpoint="chat",
+        system_instruction=system_instruction,
+        timeout_s=20.0,
     )
+    first_chunk: Optional[str] = None
+    try:
+        first_chunk = await stream_iter.__anext__()
+    except StopAsyncIteration:
+        first_chunk = None
+    except LLMGatewayError as exc:
+        if hasattr(stream_iter, "aclose"):
+            await stream_iter.aclose()
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.public_message,
+        ) from None
+    except Exception as exc:
+        if hasattr(stream_iter, "aclose"):
+            await stream_iter.aclose()
+        logger.warning("Follow-up chat stream initialization failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail="The AI synthesis service is temporarily unavailable. Please try again shortly.",
+        ) from None
 
     async def _sse_generator() -> AsyncGenerator[str, None]:
         message_id = f"msg-{uuid.uuid4().hex}"
@@ -345,46 +338,41 @@ async def followup_chat_endpoint(request: Request, req: FollowUpChatRequest):
         yield _format_ui_sse({"type": "text-start", "id": text_part_id})
 
         collected_chunks: List[str] = []
-        last_chunk_obj: Any = None
         had_error = False
 
         try:
-            is_stream, stream_or_resp = await asyncio.to_thread(
-                _build_stream_iterator, client, model_name, contents, gen_config
-            )
-            if is_stream:
-                iterator = iter(stream_or_resp)
-                while True:
-                    if await request.is_disconnected():
-                        break
-                    chunk = await asyncio.to_thread(next, iterator, _STREAM_DONE_SENTINEL)
-                    if chunk is _STREAM_DONE_SENTINEL:
-                        break
-                    last_chunk_obj = chunk
-                    try:
-                        delta = getattr(chunk, "text", None) or ""
-                    except Exception:
-                        delta = ""
-                    if delta:
-                        collected_chunks.append(delta)
-                        yield _format_ui_sse(
-                            {"type": "text-delta", "id": text_part_id, "delta": delta}
-                        )
-            else:
-                last_chunk_obj = stream_or_resp
-                full_text = (getattr(stream_or_resp, "text", None) or "").strip()
-                if full_text:
-                    collected_chunks.append(full_text)
-                    yield _format_ui_sse(
-                        {"type": "text-delta", "id": text_part_id, "delta": full_text}
-                    )
+            if first_chunk:
+                collected_chunks.append(first_chunk)
+                yield _format_ui_sse(
+                    {"type": "text-delta", "id": text_part_id, "delta": first_chunk}
+                )
 
-            log_gemini_usage("chat", model_name, last_chunk_obj)
+            async for delta in stream_iter:
+                if await request.is_disconnected():
+                    break
+                if delta:
+                    collected_chunks.append(delta)
+                    yield _format_ui_sse(
+                        {"type": "text-delta", "id": text_part_id, "delta": delta}
+                    )
         except asyncio.CancelledError:
             raise
+        except LLMGatewayError as exc:
+            had_error = True
+            logger.warning("Follow-up chat stream interrupted: %s", exc.reason)
+            yield _format_ui_sse({"type": "text-end", "id": text_part_id})
+            yield _format_ui_sse(
+                {
+                    "type": "error",
+                    "errorText": exc.public_message,
+                }
+            )
+            yield _format_ui_sse({"type": "finish", "finishReason": "error"})
+            yield "data: [DONE]\n\n"
+            return
         except Exception as exc:
             had_error = True
-            logger.warning("Follow-up chat stream (%s) failed: %s", model_name, exc)
+            logger.warning("Follow-up chat stream failed: %s", type(exc).__name__)
             yield _format_ui_sse({"type": "text-end", "id": text_part_id})
             yield _format_ui_sse(
                 {
@@ -395,6 +383,12 @@ async def followup_chat_endpoint(request: Request, req: FollowUpChatRequest):
             yield _format_ui_sse({"type": "finish", "finishReason": "error"})
             yield "data: [DONE]\n\n"
             return
+        finally:
+            if hasattr(stream_iter, "aclose"):
+                try:
+                    await stream_iter.aclose()
+                except Exception:
+                    pass
 
         yield _format_ui_sse({"type": "text-end", "id": text_part_id})
 

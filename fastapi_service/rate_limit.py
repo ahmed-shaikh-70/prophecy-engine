@@ -1,6 +1,7 @@
+import asyncio
 import ipaddress
 import logging
-from typing import Any, Callable, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Iterable, Optional, Tuple
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -14,10 +15,6 @@ logger = logging.getLogger(__name__)
 
 _KNOWN_OTHER_API_PATHS = frozenset(
     {
-        "/api/v1/verify-myth",
-        "/api/v1/search/web",
-        "/api/v1/search/briefing",
-        "/api/v1/locations",
         "/api/v1/auth/session",
         "/api/v1/auth/logout",
     }
@@ -124,16 +121,23 @@ def get_client_ip(request: Request) -> str:
 
 
 def resolve_rate_limit(path: str) -> Tuple[str, int, int]:
-    """Map an HTTP request path to (bucket_group, limit_per_window, window_seconds)."""
+    """
+    Authoritative rate-limit table mapping HTTP paths to (bucket_group, limit, window_seconds):
+    - /api/v1/search/briefing: 15/min
+    - /api/v1/evaluate, /api/v1/evaluate/stream: 5/min
+    - /api/v1/chat: 15/min
+    - /api/v1/auth/login: 10/min
+    - /api/health: 120/min
+    """
     norm = "/" + (path or "/").strip("/")
     if norm == "/api/health":
         return ("health", 120, 60)
     if norm == "/api/v1/auth/login":
         return ("auth_login", 10, 60)
+    if norm == "/api/v1/search/briefing":
+        return ("search_briefing", 15, 60)
     if norm in ("/api/v1/evaluate", "/api/v1/evaluate/stream"):
         return ("evaluate", 5, 60)
-    if norm == "/api/v1/linguistic-roots":
-        return ("linguistic_roots", 15, 60)
     if norm == "/api/v1/chat":
         return ("chat", 15, 60)
     if norm in _KNOWN_OTHER_API_PATHS:
@@ -145,9 +149,9 @@ def resolve_rate_limit(path: str) -> Tuple[str, int, int]:
 
 class RateLimitMiddleware:
     """
-    Pure ASGI rate-limiting middleware backed by persistent SQLite storage.
-    Executes OUTSIDE route dependencies (before verify_api_auth) so even 401 floods are throttled,
-    without buffering StreamingResponse SSE payloads.
+    Pure ASGI rate-limiting middleware backed by persistent SQLite storage executed off the
+    event loop via `asyncio.to_thread`. Executes OUTSIDE route dependencies (before auth) so
+    even 401 floods are throttled, without buffering SSE responses.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -163,8 +167,11 @@ class RateLimitMiddleware:
         client_ip = get_client_ip(request)
         bucket_key = f"{bucket_group}:{client_ip}"
 
-        allowed, remaining, retry_after = rate_limit_hit(
-            bucket_key, limit=limit, window_seconds=window_seconds
+        allowed, remaining, retry_after = await asyncio.to_thread(
+            rate_limit_hit,
+            bucket_key,
+            limit=limit,
+            window_seconds=window_seconds,
         )
         if not allowed:
             msg = f"Rate limit exceeded: {limit} requests per {window_seconds} seconds."
@@ -190,18 +197,26 @@ class RateLimitMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
-class _CompatibleLimiterStorage:
-    """Compatible storage shim so existing test fixtures calling limiter._storage.reset() clear SQLite buckets."""
+def reset_rate_limits() -> int:
+    """Clear all rate-limit counters in SQLite."""
+    return clear_rate_limits()
+
+
+class _LimiterStorageCompatShim:
+    """Compatibility shim so test fixtures calling `limiter._storage.reset()` clear SQLite buckets."""
 
     def reset(self) -> None:
         clear_rate_limits()
 
 
-class _CompatibleLimiter:
-    """Backward-compatible limiter export for routes importing @limiter.limit(...)."""
+class _LimiterCompatShim:
+    """
+    Compatibility shim only — all real rate limiting is enforced in `RateLimitMiddleware`
+    using `resolve_rate_limit()`. Do not rely on `@limiter.limit(...)` to configure route limits.
+    """
 
     def __init__(self) -> None:
-        self._storage = _CompatibleLimiterStorage()
+        self._storage = _LimiterStorageCompatShim()
 
     def limit(self, _limit_value: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -213,4 +228,4 @@ class _CompatibleLimiter:
         return response
 
 
-limiter = _CompatibleLimiter()
+limiter = _LimiterCompatShim()

@@ -3,7 +3,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable, List, Optional, TypeVar
+from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 from dotenv import load_dotenv
 from google import genai
@@ -19,23 +19,33 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-DEFAULT_FAST_MODEL = "gemini-2.5-flash"
-DEFAULT_REASONING_MODEL = "gemini-2.5-pro"
+DEFAULT_LITE_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_FAST_MODEL = "gemini-3.8-flash"
+DEFAULT_REASONING_MODEL = "gemini-3.8-flash"
+DEFAULT_MAX_DAILY_GROUNDED_QUERIES = 100
 DEFAULT_CORS_ORIGINS = ["http://localhost:5173", "http://localhost:3000"]
 DEFAULT_DB_PATH = "data/prophecy_engine.db"
 DEFAULT_SESSION_TTL_SECONDS = 86400
 
+# Retired model families (1.5 / 2.0 / 2.5) that return 404 on active keys.
+_RETIRED_MODEL_RE = re.compile(r"^(?:models/)?gemini-(?:1\.5|2\.0|2\.5)(?:-|$)", re.IGNORECASE)
+
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
+
+_REMAP_WARNED: set[str] = set()
+_CLIENT_CACHE: Dict[str, genai.Client] = {}
 
 
 class Settings(BaseSettings):
     app_env: str = "development"
     prophecy_db_path: str = DEFAULT_DB_PATH
     gemini_api_key: str = ""
-    serpapi_api_key: str = ""
+    gemini_lite_model: str = DEFAULT_LITE_MODEL
     gemini_fast_model: str = DEFAULT_FAST_MODEL
     gemini_reasoning_model: str = DEFAULT_REASONING_MODEL
+    enable_google_search_grounding: bool = False
+    max_daily_grounded_queries: int = DEFAULT_MAX_DAILY_GROUNDED_QUERIES
     cors_allow_origins: str = ",".join(DEFAULT_CORS_ORIGINS)
     api_auth_token: str = ""
     require_auth: bool = False
@@ -76,8 +86,6 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
-_CLIENT_CACHE: dict[str, genai.Client] = {}
-
 
 def get_app_env() -> str:
     """Return normalized application environment ('development', 'production', etc.)."""
@@ -93,6 +101,14 @@ def get_db_path() -> str:
     if raw is not None and raw.strip():
         return raw.strip()
     return (settings.prophecy_db_path or DEFAULT_DB_PATH).strip() or DEFAULT_DB_PATH
+
+
+def get_gemini_api_key() -> str:
+    """Return the configured Gemini API key from environment or settings."""
+    raw = os.getenv("GEMINI_API_KEY")
+    if raw is not None:
+        return raw.strip()
+    return (settings.gemini_api_key or "").strip()
 
 
 def get_api_auth_token() -> str:
@@ -122,8 +138,15 @@ def get_session_ttl_seconds() -> int:
             if val > 0:
                 return val
         except ValueError:
-            logger.warning("Invalid SESSION_TTL_SECONDS=%r; using default %d", raw, DEFAULT_SESSION_TTL_SECONDS)
-    val = int(getattr(settings, "session_ttl_seconds", DEFAULT_SESSION_TTL_SECONDS) or DEFAULT_SESSION_TTL_SECONDS)
+            logger.warning(
+                "Invalid SESSION_TTL_SECONDS=%r; using default %d",
+                raw,
+                DEFAULT_SESSION_TTL_SECONDS,
+            )
+    val = int(
+        getattr(settings, "session_ttl_seconds", DEFAULT_SESSION_TTL_SECONDS)
+        or DEFAULT_SESSION_TTL_SECONDS
+    )
     return val if val > 0 else DEFAULT_SESSION_TTL_SECONDS
 
 
@@ -199,7 +222,7 @@ def get_contact_email() -> str:
 
 def get_openalex_email() -> str:
     """Return optional email for OpenAlex polite pool."""
-    return (os.getenv("OPENALEX_EMAIL") or settings.openalex_email or "").strip()
+    return (os.getenv("OPENALEX_EMAIL") or settings.openalex_email or get_contact_email() or "").strip()
 
 
 def get_openalex_api_key() -> str:
@@ -221,49 +244,143 @@ def get_google_books_api_key() -> str:
 
 def get_crossref_mailto() -> str:
     """Return optional Crossref polite-pool contact email."""
-    return (os.getenv("CROSSREF_MAILTO") or settings.crossref_mailto or "").strip()
+    return (os.getenv("CROSSREF_MAILTO") or settings.crossref_mailto or get_contact_email() or "").strip()
+
+
+def reset_model_remap_warnings() -> None:
+    """Reset the one-time remap warning tracker (used in tests)."""
+    _REMAP_WARNED.clear()
+
+
+def _remap_model(name: str, default: str, env_name: str) -> str:
+    """Remap retired 1.5/2.0/2.5 Gemini model IDs to an active model with a loud warning."""
+    cleaned = (name or "").strip()
+    if cleaned.lower().startswith("models/"):
+        cleaned = cleaned[len("models/") :]
+    if not cleaned:
+        return default
+    if _RETIRED_MODEL_RE.match(cleaned):
+        warn_key = f"{env_name}:{cleaned.lower()}"
+        if warn_key not in _REMAP_WARNED:
+            _REMAP_WARNED.add(warn_key)
+            logger.warning(
+                "DEPRECATED MODEL REMAP: %s=%r references a retired Gemini model family "
+                "(returns 404 on active API keys). Auto-remapping to %r. "
+                "Update your .env to silence this warning.",
+                env_name,
+                cleaned,
+                default,
+            )
+        return default
+    return cleaned
+
+
+def get_lite_model() -> str:
+    """Return the configured lite Gemini model identifier."""
+    raw = os.getenv("GEMINI_LITE_MODEL") or settings.gemini_lite_model or DEFAULT_LITE_MODEL
+    return _remap_model(raw, DEFAULT_LITE_MODEL, "GEMINI_LITE_MODEL")
 
 
 def get_fast_model() -> str:
     """Return the configured fast Gemini model identifier."""
-    return (
+    raw = (
         os.getenv("GEMINI_FAST_MODEL")
         or os.getenv("GEMINI_MODEL_FAST")
         or settings.gemini_model_fast
         or DEFAULT_FAST_MODEL
-    ).strip()
+    )
+    return _remap_model(raw, DEFAULT_FAST_MODEL, "GEMINI_FAST_MODEL")
 
 
 def get_reasoning_model() -> str:
-    """Return the configured reasoning Gemini model identifier."""
-    return (
+    """Return the configured reasoning Gemini model identifier (gemini-4-carbon is opt-in)."""
+    raw = (
         os.getenv("GEMINI_REASONING_MODEL")
         or os.getenv("GEMINI_MODEL_REASONING")
         or settings.gemini_model_reasoning
         or DEFAULT_REASONING_MODEL
-    ).strip()
+    )
+    return _remap_model(raw, DEFAULT_REASONING_MODEL, "GEMINI_REASONING_MODEL")
 
 
-def get_model_chain(prefer_reasoning: bool = False) -> List[str]:
+def _dedupe_models(models: List[str]) -> List[str]:
+    out: List[str] = []
+    for m in models:
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
+def get_model_chain(
+    role: Any = "fast",
+    *,
+    prefer_reasoning: Optional[bool] = None,
+) -> List[str]:
     """
-    Return Gemini model fallback chain.
-    When prefer_reasoning=False, returns [fast] ONLY to prevent 10-15x Pro cost spikes.
-    When prefer_reasoning=True, returns [reasoning, fast] (deduplicated).
+    Return the ordered failover model chain for a role:
+    - 'fast':      [fast, lite] (default: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'])
+    - 'lite':      [lite, fast] (default: ['gemini-3.5-flash-lite', 'gemini-3.8-flash'])
+    - 'reasoning': [reasoning, fast, lite] (default: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'])
+    Accepts legacy bool argument (`prefer_reasoning=True` or positional bool) for compatibility.
     """
+    if prefer_reasoning is not None:
+        resolved_role = "reasoning" if prefer_reasoning else "fast"
+    elif isinstance(role, bool):
+        resolved_role = "reasoning" if role else "fast"
+    elif role is None:
+        resolved_role = "fast"
+    else:
+        resolved_role = str(role).strip().lower() or "fast"
+
+    lite = get_lite_model()
     fast = get_fast_model()
-    if not prefer_reasoning:
-        return [fast] if fast else [DEFAULT_FAST_MODEL]
-
     reasoning = get_reasoning_model()
-    chain: List[str] = []
-    for m in (reasoning, fast):
-        if m and m not in chain:
-            chain.append(m)
-    return chain or [DEFAULT_FAST_MODEL]
+
+    if resolved_role == "lite":
+        return _dedupe_models([lite, fast, DEFAULT_FAST_MODEL])
+    if resolved_role == "reasoning":
+        return _dedupe_models([reasoning, fast, DEFAULT_FAST_MODEL, lite, DEFAULT_LITE_MODEL])
+    return _dedupe_models([fast, lite, DEFAULT_LITE_MODEL])
+
+
+def is_google_grounding_enabled() -> bool:
+    """Return True when ENABLE_GOOGLE_SEARCH_GROUNDING is enabled (default False; paid-tier only)."""
+    raw = os.getenv("ENABLE_GOOGLE_SEARCH_GROUNDING")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in _TRUTHY
+    return bool(settings.enable_google_search_grounding)
+
+
+def get_max_daily_grounded_queries() -> int:
+    """Return the daily cap on model-issued Google Search grounding queries."""
+    raw = os.getenv("MAX_DAILY_GROUNDED_QUERIES")
+    if raw is not None and raw.strip():
+        try:
+            val = int(raw.strip())
+            if val >= 0:
+                return val
+        except ValueError:
+            logger.warning("Invalid MAX_DAILY_GROUNDED_QUERIES=%r; using default.", raw)
+    return max(0, int(settings.max_daily_grounded_queries))
+
+
+def log_startup_model_config() -> None:
+    """Resolve all model roles at startup so retired-model remap warnings surface immediately."""
+    lite = get_lite_model()
+    fast = get_fast_model()
+    reasoning = get_reasoning_model()
+    logger.info(
+        "gemini_config lite=%s fast=%s reasoning=%s google_search_grounding=%s daily_grounding_cap=%d",
+        lite,
+        fast,
+        reasoning,
+        is_google_grounding_enabled(),
+        get_max_daily_grounded_queries(),
+    )
 
 
 def log_gemini_usage(endpoint: str, model: str, response: Any) -> None:
-    """Log prompt, candidate, and total token counts from Gemini response.usage_metadata."""
+    """Log prompt, candidate, thoughts, and total token counts from response.usage_metadata."""
     if response is None:
         return
     usage = getattr(response, "usage_metadata", None)
@@ -272,22 +389,18 @@ def log_gemini_usage(endpoint: str, model: str, response: Any) -> None:
     if usage is None:
         return
 
-    if isinstance(usage, dict):
-        prompt_tokens = usage.get("prompt_token_count")
-        candidates_tokens = usage.get("candidates_token_count")
-        total_tokens = usage.get("total_token_count")
-    else:
-        prompt_tokens = getattr(usage, "prompt_token_count", None)
-        candidates_tokens = getattr(usage, "candidates_token_count", None)
-        total_tokens = getattr(usage, "total_token_count", None)
+    def _get(field: str) -> Any:
+        return usage.get(field) if isinstance(usage, dict) else getattr(usage, field, None)
 
     logger.info(
-        "gemini_usage endpoint=%s model=%s prompt_token_count=%s candidates_token_count=%s total_token_count=%s",
+        "gemini_usage endpoint=%s model=%s prompt_token_count=%s candidates_token_count=%s "
+        "thoughts_token_count=%s total_token_count=%s",
         endpoint,
         model,
-        prompt_tokens,
-        candidates_tokens,
-        total_tokens,
+        _get("prompt_token_count"),
+        _get("candidates_token_count"),
+        _get("thoughts_token_count"),
+        _get("total_token_count"),
     )
 
 
@@ -300,7 +413,7 @@ def get_cors_origins() -> List[str]:
 
 def get_genai_client() -> Optional[genai.Client]:
     """Return a cached Gemini client if GEMINI_API_KEY is configured, else None."""
-    key = (os.getenv("GEMINI_API_KEY") or settings.gemini_api_key or "").strip()
+    key = get_gemini_api_key()
     if not key:
         return None
     client = _CLIENT_CACHE.get(key)
@@ -310,15 +423,30 @@ def get_genai_client() -> Optional[genai.Client]:
     return client
 
 
-def with_retry(fn: Callable[[], T], attempts: int = 3, base_delay: float = 1.0) -> T:
-    """Retry transient Gemini API failures (429 / 502 / 503 / 504) with exponential backoff."""
-    for idx in range(attempts):
+def close_genai_clients() -> None:
+    """Close all cached synchronous Gemini clients on shutdown."""
+    clients = list(_CLIENT_CACHE.values())
+    _CLIENT_CACHE.clear()
+    for client in clients:
+        try:
+            client.close()
+        except Exception as exc:
+            logger.debug("Error closing cached genai client: %s", exc)
+
+
+def with_retry(fn: Callable[[], T], attempts: int = 2, base_delay: float = 0.75) -> T:
+    """
+    Legacy sync retry helper retained for backwards compatibility.
+    New async endpoints should use `llm_gateway` instead.
+    Retries only transient 502/503/504/UNAVAILABLE/DEADLINE_EXCEEDED errors (never 400/404/429).
+    """
+    for idx in range(max(1, int(attempts))):
         try:
             return fn()
         except Exception as exc:
             transient = bool(
                 re.search(
-                    r"\b(429|502|503|504)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED",
+                    r"\b(502|503|504)\b|UNAVAILABLE|DEADLINE_EXCEEDED",
                     str(exc),
                 )
             )

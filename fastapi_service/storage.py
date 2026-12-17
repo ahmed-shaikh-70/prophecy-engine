@@ -1,6 +1,7 @@
 import json
 import logging
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -11,10 +12,19 @@ from .config import get_db_path
 
 logger = logging.getLogger(__name__)
 
+CACHE_NAMESPACE_PREFIX = "v3:"
+DEFAULT_MAX_CACHE_ENTRIES = 2000
+SWEEP_INTERVAL_SECONDS = 60.0
+SWEEP_WRITE_CADENCE = 50
+
 _DB_LOCK = threading.RLock()
 _CONNECTIONS: Dict[Tuple[int, str], sqlite3.Connection] = {}
 _PATH_LOCKS: Dict[str, threading.RLock] = {}
 _INITIALIZED_PATHS: set[str] = set()
+
+# Periodic expiry sweep state keyed by (db_key, table_name): [last_sweep_mono, writes_since_sweep]
+_SWEEP_LOCK = threading.Lock()
+_SWEEP_STATE: Dict[Tuple[str, str], List[float]] = {}
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -53,6 +63,27 @@ CREATE TABLE IF NOT EXISTS cache_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_cache_entries_expires ON cache_entries(expires_at);
 """
+
+
+def versioned_cache_namespace(namespace: str) -> str:
+    """Prefix cache namespaces with `v3:` to isolate current entries from legacy cache rows."""
+    cleaned = (namespace or "").strip()
+    if cleaned.startswith(CACHE_NAMESPACE_PREFIX):
+        return cleaned
+    return f"{CACHE_NAMESPACE_PREFIX}{cleaned}"
+
+
+def get_max_cache_entries() -> int:
+    """Return the maximum number of rows permitted in `cache_entries`."""
+    raw = os.getenv("PROPHECY_MAX_CACHE_ENTRIES")
+    if raw is not None and raw.strip():
+        try:
+            val = int(raw.strip())
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_MAX_CACHE_ENTRIES
 
 
 def _resolved_db_key() -> Tuple[str, Optional[Path]]:
@@ -123,7 +154,7 @@ def get_db_connection() -> Tuple[sqlite3.Connection, threading.RLock]:
 
 
 def close_all_db_connections() -> None:
-    """Close all open SQLite connections across threads and reset initialization cache."""
+    """Close all open SQLite connections across threads and reset initialization/sweep caches."""
     with _DB_LOCK:
         for conn in list(_CONNECTIONS.values()):
             try:
@@ -132,6 +163,8 @@ def close_all_db_connections() -> None:
                 pass
         _CONNECTIONS.clear()
         _INITIALIZED_PATHS.clear()
+    with _SWEEP_LOCK:
+        _SWEEP_STATE.clear()
 
 
 def check_db_health() -> bool:
@@ -161,17 +194,57 @@ def _run_write(conn: sqlite3.Connection, lock: threading.RLock, fn) -> Any:
             raise
 
 
-# ---- Persistent Cache Helpers ----
+def _should_run_periodic_sweep(table_name: str) -> bool:
+    """
+    Determine whether an expiry sweep should run for `table_name` on the current DB.
+    Sweeps periodically (every SWEEP_INTERVAL_SECONDS or every SWEEP_WRITE_CADENCE writes)
+    instead of scanning expired rows on every write.
+    """
+    db_key, _ = _resolved_db_key()
+    key = (db_key, table_name)
+    now_mono = time.monotonic()
+    with _SWEEP_LOCK:
+        entry = _SWEEP_STATE.get(key)
+        if entry is None:
+            # First write records baseline without forcing an unnecessary sweep immediately
+            _SWEEP_STATE[key] = [now_mono, 1.0]
+            return False
+        last_sweep, writes = entry[0], entry[1] + 1.0
+        if (now_mono - last_sweep) >= SWEEP_INTERVAL_SECONDS or writes >= SWEEP_WRITE_CADENCE:
+            entry[0] = now_mono
+            entry[1] = 0.0
+            return True
+        entry[1] = writes
+        return False
+
+
+def sweep_expired_entries() -> Dict[str, int]:
+    """Explicitly purge expired rows across all SQLite tables and return deleted counts."""
+    conn, lock = get_db_connection()
+    now = time.time()
+
+    def _op(c: sqlite3.Connection) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        for tbl in ("cache_entries", "sessions", "rate_limits", "report_citations"):
+            cur = c.execute(f"DELETE FROM {tbl} WHERE expires_at <= ?", (now,))
+            counts[tbl] = int(cur.rowcount or 0)
+        return counts
+
+    return _run_write(conn, lock, _op)
+
+
+# ---- Persistent Cache Helpers (v3 namespaced + row-capped) ----
 
 
 def cache_get(namespace: str, cache_key: str) -> Optional[Any]:
-    """Retrieve a non-expired JSON payload from SQLite cache_entries, or None."""
+    """Retrieve a non-expired JSON payload from SQLite cache_entries (v3 namespace), or None."""
+    ns = versioned_cache_namespace(namespace)
     conn, lock = get_db_connection()
     now = time.time()
     with lock:
         row = conn.execute(
             "SELECT payload_json, expires_at FROM cache_entries WHERE namespace = ? AND cache_key = ?",
-            (namespace, cache_key),
+            (ns, cache_key),
         ).fetchone()
         if row is None:
             return None
@@ -179,7 +252,7 @@ def cache_get(namespace: str, cache_key: str) -> Optional[Any]:
             def _delete_expired(c: sqlite3.Connection) -> None:
                 c.execute(
                     "DELETE FROM cache_entries WHERE namespace = ? AND cache_key = ?",
-                    (namespace, cache_key),
+                    (ns, cache_key),
                 )
             _run_write(conn, lock, _delete_expired)
             return None
@@ -194,22 +267,52 @@ def cache_set(
     cache_key: str,
     payload: Any,
     ttl_seconds: int = 600,
+    *,
+    max_entries: Optional[int] = None,
 ) -> None:
-    """Persist a JSON-serializable payload into SQLite cache_entries with TTL."""
+    """
+    Persist a JSON-serializable payload into SQLite cache_entries under a `v3:` namespace.
+    Runs expiry sweeps periodically (not on every write) and caps total rows to `max_entries`.
+    """
+    ns = versioned_cache_namespace(namespace)
     serialized = json.dumps(payload, ensure_ascii=False)
     conn, lock = get_db_connection()
     now = time.time()
     expires_at = now + max(1, int(ttl_seconds))
+    cap = max(1, int(max_entries)) if max_entries is not None else get_max_cache_entries()
+    do_sweep = _should_run_periodic_sweep("cache_entries")
 
     def _op(c: sqlite3.Connection) -> None:
-        c.execute("DELETE FROM cache_entries WHERE expires_at <= ?", (now,))
+        if do_sweep:
+            c.execute("DELETE FROM cache_entries WHERE expires_at <= ?", (now,))
         c.execute(
             """
             INSERT OR REPLACE INTO cache_entries (namespace, cache_key, payload_json, created_at, expires_at)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (namespace, cache_key, serialized, now, expires_at),
+            (ns, cache_key, serialized, now, expires_at),
         )
+        count_row = c.execute("SELECT COUNT(*) AS cnt FROM cache_entries").fetchone()
+        total_rows = int(count_row["cnt"]) if count_row else 0
+        if total_rows > cap:
+            # First drop any expired rows if we haven't swept yet, then evict oldest rows.
+            if not do_sweep:
+                c.execute("DELETE FROM cache_entries WHERE expires_at <= ?", (now,))
+                count_row = c.execute("SELECT COUNT(*) AS cnt FROM cache_entries").fetchone()
+                total_rows = int(count_row["cnt"]) if count_row else 0
+            overflow = total_rows - cap
+            if overflow > 0:
+                c.execute(
+                    """
+                    DELETE FROM cache_entries
+                    WHERE rowid IN (
+                        SELECT rowid FROM cache_entries
+                        ORDER BY expires_at ASC, created_at ASC
+                        LIMIT ?
+                    )
+                    """,
+                    (overflow,),
+                )
 
     _run_write(conn, lock, _op)
 
@@ -218,19 +321,21 @@ def cache_delete(
     namespace: Optional[str] = None,
     cache_key: Optional[str] = None,
 ) -> int:
-    """Delete matching cache entries (single key, whole namespace, or entire cache)."""
+    """Delete matching cache entries (single key, whole v3 namespace, or entire cache)."""
     conn, lock = get_db_connection()
 
     def _op(c: sqlite3.Connection) -> int:
         if namespace is not None and cache_key is not None:
+            ns = versioned_cache_namespace(namespace)
             cur = c.execute(
                 "DELETE FROM cache_entries WHERE namespace = ? AND cache_key = ?",
-                (namespace, cache_key),
+                (ns, cache_key),
             )
         elif namespace is not None:
+            ns = versioned_cache_namespace(namespace)
             cur = c.execute(
                 "DELETE FROM cache_entries WHERE namespace = ?",
-                (namespace,),
+                (ns,),
             )
         else:
             cur = c.execute("DELETE FROM cache_entries")
@@ -247,9 +352,11 @@ def session_create(token_hash: str, ttl_seconds: int = 86400) -> float:
     conn, lock = get_db_connection()
     now = time.time()
     expires_at = now + max(1, int(ttl_seconds))
+    do_sweep = _should_run_periodic_sweep("sessions")
 
     def _op(c: sqlite3.Connection) -> None:
-        c.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+        if do_sweep:
+            c.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
         c.execute(
             """
             INSERT OR REPLACE INTO sessions (token_hash, created_at, expires_at)
@@ -316,9 +423,11 @@ def rate_limit_hit(
     window_end = window_start + window
     expires_at = float(window_end)
     retry_after = max(1, int(math.ceil(window_end - now)))
+    do_sweep = _should_run_periodic_sweep("rate_limits")
 
     def _op(c: sqlite3.Connection) -> Tuple[bool, int, int]:
-        c.execute("DELETE FROM rate_limits WHERE expires_at <= ?", (now,))
+        if do_sweep:
+            c.execute("DELETE FROM rate_limits WHERE expires_at <= ?", (now,))
         c.execute(
             """
             INSERT INTO rate_limits (bucket_key, window_start, count, expires_at)
@@ -408,9 +517,11 @@ def report_citations_upsert(
     urls_json = json.dumps(urls, ensure_ascii=False)
     citations_json = json.dumps(citations, ensure_ascii=False)
     summary = context_summary or ""
+    do_sweep = _should_run_periodic_sweep("report_citations")
 
     def _op(c: sqlite3.Connection) -> None:
-        c.execute("DELETE FROM report_citations WHERE expires_at <= ?", (now,))
+        if do_sweep:
+            c.execute("DELETE FROM report_citations WHERE expires_at <= ?", (now,))
         c.execute(
             """
             INSERT OR REPLACE INTO report_citations

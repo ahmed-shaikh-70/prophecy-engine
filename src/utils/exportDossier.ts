@@ -1,196 +1,290 @@
-import { ProphecyReport } from '../types/prophecy';
+import type { PillarEvaluation, ProphecyReport, SourceCitation } from '../types/prophecy';
+import {
+  GROUNDING_LEAD,
+  GROUNDING_VERIFIED,
+  authorityLabel,
+  formatConfidence,
+  granularityLabel,
+  isPreliminaryPillar,
+  resolveGroundingTier,
+} from './groundingDisplay';
+import { sanitizeHttpUrl } from './sanitizeUrl';
+
+function formatGroundedSource(s: SourceCitation): string {
+  const tier = resolveGroundingTier(s);
+  const authority = authorityLabel(s.tier);
+  const gran = granularityLabel(s.contentGranularity);
+  const safeUrl = sanitizeHttpUrl(s.onlineSourceUrl) || sanitizeHttpUrl(s.urlOrArchiveRef);
+
+  const lines: string[] = [
+    `#### ${s.title}`,
+    `* **Author / Source:** ${s.authorOrSource}${s.yearOrEra ? ` (${s.yearOrEra})` : ''}`,
+  ];
+  if (s.work) lines.push(`* **Work:** ${s.work}`);
+  lines.push(
+    `* **Source Authority:** ${authority} | **Grounding Status:** ${tier}${gran ? ` (${gran})` : ''}${s.stance ? ` | **Stance:** ${s.stance}` : ''}`
+  );
+  if (s.manuscriptOrCatalogId) {
+    lines.push(`* **Catalog / ID:** ${s.manuscriptOrCatalogId}`);
+  }
+  if (safeUrl) {
+    lines.push(`* **Source URL:** ${safeUrl}`);
+  }
+  lines.push('');
+
+  if (tier === GROUNDING_VERIFIED) {
+    lines.push(`> "${s.primaryExcerpt}"`);
+  } else {
+    lines.push(`*Summary from retrieved abstract/snippet:* ${s.primaryExcerpt}`);
+  }
+
+  if (s.surroundingContext) {
+    lines.push('');
+    lines.push(`*Context:* ${s.surroundingContext}`);
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+function formatUnverifiedLead(lead: SourceCitation): string {
+  const metaParts = [
+    lead.authorOrSource,
+    lead.yearOrEra ? `(${lead.yearOrEra})` : '',
+    lead.work ? `— ${lead.work}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const note = lead.primaryExcerpt ? ` — ${lead.primaryExcerpt}` : '';
+  return `* **${lead.title}**${metaParts ? ` (${metaParts})` : ''} [Unverified Lead · ${authorityLabel(lead.tier)}]${note}`;
+}
+
+function formatPillarSection(heading: string, pillar: PillarEvaluation): string {
+  const scoreText = formatConfidence(pillar.confidenceScore);
+  const preliminary = isPreliminaryPillar(pillar);
+
+  const groundedSources: SourceCitation[] = [];
+  const leads: SourceCitation[] = [];
+  const seenLeadIds = new Set<string>();
+
+  for (const s of pillar.sources || []) {
+    if (resolveGroundingTier(s) === GROUNDING_LEAD) {
+      const k = s.id || `${s.title}-${leads.length}`;
+      if (!seenLeadIds.has(k)) {
+        seenLeadIds.add(k);
+        leads.push(s);
+      }
+    } else {
+      groundedSources.push(s);
+    }
+  }
+  for (const l of pillar.unverifiedLeads || []) {
+    const k = l.id || `${l.title}-${leads.length}`;
+    if (!seenLeadIds.has(k)) {
+      seenLeadIds.add(k);
+      leads.push(l);
+    }
+  }
+
+  const lines: string[] = [
+    `### ${heading}`,
+    `- **Confidence:** ${scoreText ?? `${pillar.evidenceStatus || 'Insufficient Evidence'} (Unscored)`}${preliminary ? ' [Preliminary — abstract/snippet only]' : ''}`,
+    `- **Evidence Status:** ${pillar.evidenceStatus || 'Insufficient Evidence'}`,
+    `- **Assessment:** ${pillar.stanceSummary}`,
+  ];
+
+  if (pillar.keyFindings && pillar.keyFindings.length > 0) {
+    lines.push('- **Key Findings:**');
+    for (const f of pillar.keyFindings) {
+      lines.push(`  * ${f}`);
+    }
+  }
+
+  lines.push('');
+  if (groundedSources.length > 0) {
+    lines.push('**Grounded Sources:**');
+    lines.push('');
+    for (const s of groundedSources) {
+      lines.push(formatGroundedSource(s));
+    }
+  } else {
+    lines.push(
+      pillar.evidenceStatus === 'Not Applicable'
+        ? '*Not applicable to this lens.*'
+        : '*Insufficient evidence: no relevant grounded sources retrieved in this pillar.*'
+    );
+    lines.push('');
+  }
+
+  if (leads.length > 0) {
+    lines.push('**Leads to check manually (not retrieved):**');
+    for (const lead of leads) {
+      lines.push(formatUnverifiedLead(lead));
+    }
+    lines.push('');
+  }
+
+  return lines.join('\n');
+}
 
 export function generateMarkdownReport(report: ProphecyReport): string {
-  let md = `# PROPHECY ENGINE ACADEMIC RESEARCH DOSSIER
-**Evaluation Reference ID:** ${report.id}  
-**Date of Evaluation:** ${new Date(report.timestamp).toLocaleDateString()}  
-**Inquiry / Claim:** "${report.query}"  
-**Disciplinary Domain:** ${report.category}  
+  const verdictScore = formatConfidence(report.verdict.confidenceScore);
+  const sections: string[] = [];
 
----
+  // Header & Verdict
+  const headerLines: string[] = [
+    '# PROPHECY ENGINE RESEARCH DOSSIER',
+    `**Evaluation Reference ID:** ${report.id}  `,
+    `**Date of Evaluation:** ${new Date(report.timestamp).toLocaleDateString()}  `,
+    `**Inquiry / Claim:** ${report.query}  `,
+    `**Disciplinary Domain:** ${report.category}  `,
+    '',
+    '---',
+    '',
+    '## 1. EPISTEMOLOGICAL VERDICT',
+    `- **Verdict Classification:** ${report.verdict.epistemologicalStance}`,
+    `- **Confidence:** ${
+      verdictScore !== null
+        ? `${verdictScore} (${report.verdict.confidenceLabel})`
+        : `Unscored (${report.verdict.confidenceLabel || 'Insufficient Evidence'})`
+    }`,
+    `- **Falsifiability:** ${report.verdict.falsifiabilityStatus}`,
+  ];
 
-## 1. EPISTEMOLOGICAL VERDICT & CONFIDENCE GAUGE
-- **Verdict Classification:** ${report.verdict.epistemologicalStance}
-- **Confidence Rating:** ${report.verdict.confidenceScore}% (${report.verdict.confidenceLabel})
-- **Falsifiability Protocol:** ${report.verdict.falsifiabilityStatus}
-${report.entityType ? `- **Entity / Classification:** ${report.entityType}\n` : ''}- **Historical Syncretism Trail:** ${report.verdict.syncretismRootSummary}
+  if (report.entityType) {
+    headerLines.push(`- **Topic Type:** ${report.entityType}`);
+  }
+  if (report.verdict.syncretismRootSummary) {
+    headerLines.push(`- **Historical Syncretism Trail:** ${report.verdict.syncretismRootSummary}`);
+  }
+  headerLines.push('');
 
-${report.quickKnowledgeSummary ? `### Knowledge Briefing\n${report.quickKnowledgeSummary}\n\n` : ''}### Executive Synthesis
-> "${report.verdict.executiveSummary}"
+  if (report.quickKnowledgeSummary) {
+    headerLines.push('### Knowledge Briefing', report.quickKnowledgeSummary, '');
+  }
 
-### Strict Hierarchy Audit
-${report.verdict.strictHierarchyAudit}
+  headerLines.push('### Executive Synthesis', report.verdict.executiveSummary, '');
 
----
+  if (report.verdict.strictHierarchyAudit) {
+    headerLines.push('### Source Authority Audit', report.verdict.strictHierarchyAudit, '');
+  }
 
-## 2. PHYSICAL MANUSCRIPT & ARTIFACT REPOSITORIES
-${(report.physicalManuscriptLocations || [])
-  .map(
-    (loc) => `* **${loc.manuscriptName}**
-  * *Institution:* ${loc.institutionName} (${loc.city}, ${loc.country})
-  * *Shelfmark:* ${loc.shelfmark}
-  * *Coordinates:* ${loc.latitude}°, ${loc.longitude}°
-  * *Access:* ${loc.accessStatus}
-  * *Significance:* ${loc.historicalSignificance}
-  * *Google Maps:* ${loc.googleMapsUrl}
-`
-  )
-  .join('\n')}
+  sections.push(headerLines.join('\n'));
 
----
+  // 4-Pillar Cross-Evaluation (evidence first)
+  const pillarsSection = [
+    '## 2. 4-PILLAR CROSS-VERIFICATION EVIDENCE',
+    '',
+    formatPillarSection('Pillar I: Academic & Peer-Reviewed Research', report.pillars.academic),
+    '---',
+    '',
+    formatPillarSection('Pillar II: Historical & Archival Records', report.pillars.historical),
+    '---',
+    '',
+    formatPillarSection('Pillar III: Scriptural & Textual Traditions', report.pillars.scriptural),
+    '---',
+    '',
+    formatPillarSection('Pillar IV: Esoteric, Myth & Folklore', report.pillars.esoteric),
+  ].join('\n');
+  sections.push(pillarsSection);
 
-## 3. 4-PILLAR CROSS-EVALUATION EVIDENCE
+  // Optional Physical Manuscript Locations
+  const locations = report.physicalManuscriptLocations || [];
+  if (locations.length > 0) {
+    const locLines = ['## PHYSICAL MANUSCRIPT & ARTIFACT REPOSITORIES', ''];
+    for (const loc of locations) {
+      const place = [loc.city, loc.country].filter(Boolean).join(', ');
+      locLines.push(`* **${loc.manuscriptName}**`);
+      locLines.push(`  * *Institution:* ${loc.institutionName}${place ? ` (${place})` : ''}`);
+      if (loc.shelfmark) locLines.push(`  * *Shelfmark:* ${loc.shelfmark}`);
+      if (
+        typeof loc.latitude === 'number' &&
+        Number.isFinite(loc.latitude) &&
+        typeof loc.longitude === 'number' &&
+        Number.isFinite(loc.longitude)
+      ) {
+        locLines.push(`  * *Coordinates:* ${loc.latitude}°, ${loc.longitude}°`);
+      }
+      if (loc.accessStatus) locLines.push(`  * *Access:* ${loc.accessStatus}`);
+      if (loc.historicalSignificance) {
+        locLines.push(`  * *Significance:* ${loc.historicalSignificance}`);
+      }
+      const safeMapUrl = sanitizeHttpUrl(loc.googleMapsUrl);
+      if (safeMapUrl) locLines.push(`  * *Map:* ${safeMapUrl}`);
+      const safeScanUrl = sanitizeHttpUrl(loc.digitalScanUrl);
+      if (safeScanUrl) locLines.push(`  * *Digital Source:* ${safeScanUrl}`);
+      locLines.push('');
+    }
+    sections.push(locLines.join('\n'));
+  }
 
-### Pillar I: Academic & Peer-Reviewed Science
-- **Confidence Rating:** ${report.pillars.academic.confidenceScore}%
-- **Status:** ${report.pillars.academic.evidenceStatus}
-- **Stance Synthesis:** ${report.pillars.academic.stanceSummary}
-- **Key Findings:**
-${report.pillars.academic.keyFindings.map((f) => `  * ${f}`).join('\n')}
+  // Optional Timeline
+  const timeline = report.timeline || [];
+  if (timeline.length > 0) {
+    const tlLines = ['## HISTORICAL EVOLUTION TIMELINE', ''];
+    const sorted = [...timeline].sort((a, b) => a.eraOrder - b.eraOrder);
+    for (const t of sorted) {
+      tlLines.push(`### ${t.yearOrEra} — ${t.title} (${t.civilizationOrTradition})`);
+      if (t.keyArtifactOrManuscript) {
+        tlLines.push(`* **Key Record:** ${t.keyArtifactOrManuscript}`);
+      }
+      tlLines.push(`* **Context:** ${t.description}`);
+      if (t.evolutionVector) {
+        tlLines.push(`* **Development:** ${t.evolutionVector}`);
+      }
+      tlLines.push('');
+    }
+    sections.push(tlLines.join('\n'));
+  }
 
-**Citations & Excerpts:**
-${report.pillars.academic.sources
-  .map(
-    (s) => `#### ${s.title}
-* **Author/Scribe:** ${s.authorOrSource} (${s.yearOrEra})
-* **Work:** ${s.work}
-* **Hierarchy:** ${s.tierLabel} | Stance: ${s.stance}
-${s.manuscriptOrCatalogId ? `* **Catalog / DOI:** ${s.manuscriptOrCatalogId}\n` : ''}
-> "${s.primaryExcerpt}"
+  // Optional Etymology
+  const etymology = report.etymologyAndLinguisticRoots || [];
+  if (etymology.length > 0) {
+    const etyLines = ['## LINGUISTIC ROOTS & SEMANTIC DRIFT', ''];
+    for (const e of etymology) {
+      etyLines.push(`* **${e.rootTerm}** (${e.language})`);
+      if (e.literalMeaning) etyLines.push(`  * *Literal Meaning:* ${e.literalMeaning}`);
+      if (e.historicalDrift) etyLines.push(`  * *Semantic Drift:* ${e.historicalDrift}`);
+      etyLines.push('');
+    }
+    sections.push(etyLines.join('\n'));
+  }
 
-*Surrounding Context:* ${s.surroundingContext}
-`
-  )
-  .join('\n')}
+  // Optional Rigor & Counterarguments
+  const counterargs = (report.criticalCounterarguments || []).filter((c) => Boolean(c && c.trim()));
+  const openQuestions = (report.openScholarlyQuestions || []).filter((q) => Boolean(q && q.trim()));
+  if (counterargs.length > 0 || openQuestions.length > 0) {
+    const rigorLines = ['## SCHOLARLY RIGOR & CAVEATS', ''];
+    if (counterargs.length > 0) {
+      rigorLines.push('### Critical Counterarguments');
+      counterargs.forEach((c, i) => rigorLines.push(`${i + 1}. ${c}`));
+      rigorLines.push('');
+    }
+    if (openQuestions.length > 0) {
+      rigorLines.push('### Open Scholarly Questions');
+      openQuestions.forEach((q, i) => rigorLines.push(`${i + 1}. ${q}`));
+      rigorLines.push('');
+    }
+    sections.push(rigorLines.join('\n'));
+  }
 
----
+  // Optional Recommended Books
+  const books = report.recommendedBooks || [];
+  if (books.length > 0) {
+    const bookLines = ['## SOURCES & FURTHER READING', ''];
+    for (const b of books) {
+      bookLines.push(`* **${b.title}**${b.centuryOrYear ? ` (${b.centuryOrYear})` : ''}`);
+      bookLines.push(`  * *Author:* ${b.author}${b.era ? ` [${b.era}]` : ''}`);
+      if (b.keyWork) bookLines.push(`  * *Work:* ${b.keyWork}`);
+      if (b.relevanceExplanation) bookLines.push(`  * *Relevance:* ${b.relevanceExplanation}`);
+      const safeBookUrl = sanitizeHttpUrl(b.archiveOrSearchUrl);
+      if (safeBookUrl) bookLines.push(`  * *Source URL:* ${safeBookUrl}`);
+      bookLines.push('');
+    }
+    sections.push(bookLines.join('\n'));
+  }
 
-### Pillar II: Historical & Ancient Manuscripts
-- **Confidence Rating:** ${report.pillars.historical.confidenceScore}%
-- **Status:** ${report.pillars.historical.evidenceStatus}
-- **Stance Synthesis:** ${report.pillars.historical.stanceSummary}
-- **Key Findings:**
-${report.pillars.historical.keyFindings.map((f) => `  * ${f}`).join('\n')}
-
-**Citations & Excerpts:**
-${report.pillars.historical.sources
-  .map(
-    (s) => `#### ${s.title}
-* **Author/Scribe:** ${s.authorOrSource} (${s.yearOrEra})
-* **Work:** ${s.work}
-* **Hierarchy:** ${s.tierLabel} | Stance: ${s.stance}
-${s.manuscriptOrCatalogId ? `* **Catalog / DOI:** ${s.manuscriptOrCatalogId}\n` : ''}
-> "${s.primaryExcerpt}"
-
-*Surrounding Context:* ${s.surroundingContext}
-`
-  )
-  .join('\n')}
-
----
-
-### Pillar III: Scriptural & Theological Exegesis
-- **Confidence Rating:** ${report.pillars.scriptural.confidenceScore}%
-- **Status:** ${report.pillars.scriptural.evidenceStatus}
-- **Stance Synthesis:** ${report.pillars.scriptural.stanceSummary}
-- **Key Findings:**
-${report.pillars.scriptural.keyFindings.map((f) => `  * ${f}`).join('\n')}
-
-**Citations & Excerpts:**
-${report.pillars.scriptural.sources
-  .map(
-    (s) => `#### ${s.title}
-* **Author/Scribe:** ${s.authorOrSource} (${s.yearOrEra})
-* **Work:** ${s.work}
-* **Hierarchy:** ${s.tierLabel} | Stance: ${s.stance}
-${s.manuscriptOrCatalogId ? `* **Catalog / DOI:** ${s.manuscriptOrCatalogId}\n` : ''}
-> "${s.primaryExcerpt}"
-
-*Surrounding Context:* ${s.surroundingContext}
-`
-  )
-  .join('\n')}
-
----
-
-### Pillar IV: Esoteric & Occult Traditions
-- **Confidence Rating:** ${report.pillars.esoteric.confidenceScore}%
-- **Status:** ${report.pillars.esoteric.evidenceStatus}
-- **Stance Synthesis:** ${report.pillars.esoteric.stanceSummary}
-- **Key Findings:**
-${report.pillars.esoteric.keyFindings.map((f) => `  * ${f}`).join('\n')}
-
-**Citations & Excerpts:**
-${report.pillars.esoteric.sources
-  .map(
-    (s) => `#### ${s.title}
-* **Author/Scribe:** ${s.authorOrSource} (${s.yearOrEra})
-* **Work:** ${s.work}
-* **Hierarchy:** ${s.tierLabel} | Stance: ${s.stance}
-${s.manuscriptOrCatalogId ? `* **Catalog / DOI:** ${s.manuscriptOrCatalogId}\n` : ''}
-> "${s.primaryExcerpt}"
-
-*Surrounding Context:* ${s.surroundingContext}
-`
-  )
-  .join('\n')}
-
----
-
-## 4. HISTORICAL EVOLUTION TIMELINE
-${[...(report.timeline || [])]
-  .sort((a, b) => a.eraOrder - b.eraOrder)
-  .map(
-    (t) => `### ${t.yearOrEra} — ${t.title} (${t.civilizationOrTradition})
-* **Key Artifact / Manuscript:** ${t.keyArtifactOrManuscript}
-* **Context:** ${t.description}
-* **Mutation Vector:** "${t.evolutionVector}"
-`
-  )
-  .join('\n')}
-
----
-
-## 5. LINGUISTIC ROOTS & ETYMOLOGICAL DRIFT
-${report.etymologyAndLinguisticRoots
-  .map(
-    (e) => `* **${e.rootTerm}** (${e.language})
-  * *Literal Meaning:* "${e.literalMeaning}"
-  * *Semantic Drift:* ${e.historicalDrift}
-`
-  )
-  .join('\n')}
-
----
-
-## 6. SCHOLARLY RIGOR & CAVEATS
-
-### Critical Counterarguments
-${report.criticalCounterarguments.map((c, i) => `${i + 1}. ${c}`).join('\n')}
-
-### Unresolved Inquiries
-${report.openScholarlyQuestions.map((q, i) => `${i + 1}. ${q}`).join('\n')}
-
----
-
-${
-  report.recommendedBooks && report.recommendedBooks.length > 0
-    ? `## 7. RECOMMENDED SCHOLARLY REFERENCES & BOOKS
-${report.recommendedBooks
-  .map(
-    (b) => `* **${b.title}** (${b.centuryOrYear})
-  * *Author:* ${b.author} [${b.era}]
-  * *Key Work:* ${b.keyWork}
-  * *Relevance:* ${b.relevanceExplanation}
-  ${b.archiveOrSearchUrl ? `* *Archive / Search:* ${b.archiveOrSearchUrl}\n` : ''}`
-  )
-  .join('\n')}
----
-`
-    : ''
-}*Generated by Prophecy Engine — Scholarly 4-Pillar Cross-Evaluation Platform*
-`;
-  return md;
+  sections.push('*Generated by Prophecy Engine — 4-Pillar Cross-Verification Platform*\n');
+  return sections.join('\n---\n\n');
 }
 
 export function downloadFile(content: string, filename: string, type: string = 'text/markdown'): void {

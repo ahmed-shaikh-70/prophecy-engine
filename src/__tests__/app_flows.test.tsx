@@ -1,65 +1,76 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App';
-import type { ChatSession, FastSearchResponse, ProphecyReport } from '../types/prophecy';
+import { LOCAL_STORAGE_KEY } from '../utils/storageValidation';
+import type {
+  ChatSession,
+  FastSearchResponse,
+  HistoryEntry,
+  ProphecyReport,
+} from '../types/prophecy';
 
 function makeMinimalReport(id: string, query: string): ProphecyReport {
-  const emptyPillar = (pillar: 'academic' | 'historical' | 'scriptural' | 'esoteric') => ({
+  const buildPillar = (pillar: 'academic' | 'historical' | 'scriptural' | 'esoteric') => ({
     stanceSummary: `${pillar} summary`,
-    confidenceScore: 75,
-    evidenceStatus: 'Verified',
-    keyFindings: [`Key finding for ${query}`],
-    sources: [
-      {
-        id: `src-${id}-${pillar}`,
-        pillar,
-        tier: 1 as const,
-        tierLabel: 'Tier 1: Peer-Reviewed',
-        title: `${query} ${pillar} witness`,
-        authorOrSource: 'Archive Scholar',
-        yearOrEra: '2020',
-        work: 'Epigraphic Corpus',
-        primaryExcerpt: `Excerpt for ${query}`,
-        surroundingContext: 'Surrounding context',
-        stance: 'Supports' as const,
-        onlineSourceUrl: `https://example.org/${id}/${pillar}`,
-      },
-    ],
+    confidenceScore: pillar === 'esoteric' ? null : 75,
+    evidenceStatus:
+      pillar === 'esoteric'
+        ? ('Insufficient Evidence' as const)
+        : ('Verified Direct Quote' as const),
+    keyFindings: pillar === 'esoteric' ? [] : [`Key finding for ${query}`],
+    sources:
+      pillar === 'esoteric'
+        ? []
+        : [
+            {
+              id: `src-${id}-${pillar}`,
+              pillar,
+              tier: 1 as const,
+              tierLabel: 'Primary / Peer-reviewed',
+              title: `${query} ${pillar} witness`,
+              authorOrSource: 'Archive Scholar',
+              yearOrEra: '2020',
+              work: 'Epigraphic Corpus',
+              primaryExcerpt: `Excerpt for ${query}`,
+              surroundingContext: 'Surrounding context',
+              stance: 'Supports' as const,
+              groundingTier: 'Verified Direct Quote' as const,
+              contentGranularity: 'full_text' as const,
+              quoteVerified: true,
+              onlineSourceUrl: `https://example.org/${id}/${pillar}`,
+            },
+          ],
   });
 
   return {
     id,
     query,
-    category: 'Occult History',
-    entityType: 'Manuscript / Artifact',
+    category: 'History',
+    entityType: 'Historical Event',
     quickKnowledgeSummary: `Summary for ${query}`,
-    timestamp: '2026-12-16T00:00:00Z',
+    timestamp: '2026-12-17T00:00:00Z',
     verdict: {
-      epistemologicalStance: 'Syncretic Origin',
+      epistemologicalStance: 'Historically Supported',
       confidenceScore: 76,
       confidenceLabel: 'High',
       executiveSummary: `Executive summary for ${query}`,
       falsifiabilityStatus: 'Historically Testable',
-      strictHierarchyAudit: 'Primary manuscripts govern.',
-      syncretismRootSummary: 'Cross-cultural origin.',
     },
     pillars: {
-      academic: emptyPillar('academic'),
-      historical: emptyPillar('historical'),
-      scriptural: emptyPillar('scriptural'),
-      esoteric: emptyPillar('esoteric'),
+      academic: buildPillar('academic'),
+      historical: buildPillar('historical'),
+      scriptural: buildPillar('scriptural'),
+      esoteric: buildPillar('esoteric'),
     },
+    coverage: [
+      { source: 'Wikipedia', status: 'ok', count: 2 },
+      { source: 'OpenAlex', status: 'ok', count: 1 },
+    ],
     timeline: [],
     physicalManuscriptLocations: [],
-    etymologyAndLinguisticRoots: [
-      {
-        rootTerm: 'hermes',
-        language: 'Greek',
-        literalMeaning: 'Herald / boundary stone',
-        historicalDrift: 'Hellenistic syncretism',
-      },
-    ],
+    recommendedBooks: [],
+    etymologyAndLinguisticRoots: [],
     criticalCounterarguments: ['Debated provenance.'],
     openScholarlyQuestions: ['Earliest stratum date?'],
   };
@@ -105,7 +116,7 @@ function makeAuthSessionResponse(
   );
 }
 
-describe('App integration flows', () => {
+describe('App Search-First integration flows', () => {
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
@@ -118,10 +129,53 @@ describe('App integration flows', () => {
     localStorage.clear();
   });
 
+  it('opens to a clean Search-First landing screen with no curated dossier, no spinner, no chat drawer, and example chips that only fill input', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/auth/session')) {
+        return Promise.resolve(makeAuthSessionResponse());
+      }
+      return Promise.reject(new Error(`Unexpected fetch on landing: ${url}`));
+    });
+    globalThis.fetch = fetchMock;
+
+    render(<App />);
+
+    // Landing explainer visible, no spinner, no curated dossier loaded, no chat button
+    expect(
+      screen.getByRole('heading', { name: /Ask any question, or cross-verify a disputed claim/i })
+    ).toBeInTheDocument();
+    expect(screen.getByText('General Search Examples')).toBeInTheDocument();
+    expect(screen.getByText('Cross-Verify Examples')).toBeInTheDocument();
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByText(/Epistemological Verdict/i)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Chat Sessions/i })).toBeNull();
+    expect(screen.queryByText(/Baal & Jinn/i)).toBeNull();
+
+    // Clicking an example chip only fills the search bar (does not auto-submit)
+    const exampleChip = screen.getByRole('button', { name: /CRISPR gene editing/i });
+    await user.click(exampleChip);
+
+    const combobox = screen.getByRole('combobox') as HTMLTextAreaElement;
+    expect(combobox.value.toLowerCase()).toContain('crispr');
+    // Still on landing; only /api/v1/auth/session was called
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it('streams AI SDK UI Message Stream v1 chat, aborts in-flight fetch on thread switch, and sends selected session bound context', async () => {
     const user = userEvent.setup();
     const alphaReport = makeMinimalReport('report-alpha', 'Alpha Codex Investigation');
-    localStorage.setItem('prophecy_engine_history_v1', JSON.stringify([alphaReport]));
+    const historyV2: HistoryEntry[] = [
+      {
+        mode: 'dossier',
+        id: alphaReport.id,
+        query: alphaReport.query,
+        timestamp: alphaReport.timestamp,
+        report: alphaReport,
+      },
+    ];
+    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(historyV2));
 
     const sessions: ChatSession[] = [
       {
@@ -129,7 +183,7 @@ describe('App integration flows', () => {
         reportId: 'report-alpha',
         title: 'Alpha Codex Thread',
         topic: 'Alpha Codex Investigation',
-        category: 'Occult History',
+        category: 'History',
         contextSummary: 'Alpha executive summary',
         verifiedCitations: [
           {
@@ -138,8 +192,8 @@ describe('App integration flows', () => {
             url: 'https://example.org/alpha-witness',
           },
         ],
-        createdAt: '2026-12-16T00:00:00Z',
-        updatedAt: '2026-12-16T00:00:00Z',
+        createdAt: '2026-12-17T00:00:00Z',
+        updatedAt: '2026-12-17T00:00:00Z',
         messages: [],
       },
       {
@@ -147,18 +201,18 @@ describe('App integration flows', () => {
         reportId: 'report-beta',
         title: 'Beta Tablet Thread',
         topic: 'Beta Tablet Investigation',
-        category: 'Ancient Archaeology',
+        category: 'Archaeology',
         contextSummary: 'Beta bound executive summary',
         verifiedCitations: [
           {
             id: 'cit-beta',
-            title: 'Beta Cuneiform Witness',
+            title: 'Beta Epigraphic Witness',
             url: 'https://example.org/beta-witness',
             sourcePlatform: 'OpenAlex',
           },
         ],
-        createdAt: '2026-12-16T00:01:00Z',
-        updatedAt: '2026-12-16T00:01:00Z',
+        createdAt: '2026-12-17T00:01:00Z',
+        updatedAt: '2026-12-17T00:01:00Z',
         messages: [],
       },
     ];
@@ -191,7 +245,7 @@ describe('App integration flows', () => {
             {
               sourceId: 'src-beta',
               url: 'https://example.org/beta-witness',
-              title: 'Beta Cuneiform Witness',
+              title: 'Beta Epigraphic Witness',
             },
           ])
         );
@@ -200,6 +254,10 @@ describe('App integration flows', () => {
     });
 
     const { container } = render(<App />);
+
+    // Open saved dossier from History dropdown in Navbar so activeView becomes 'verify'
+    await user.click(screen.getByRole('button', { name: /Search History/i }));
+    await user.click(screen.getByRole('menuitem', { name: /Alpha Codex Investigation/i }));
 
     const chatInput = await screen.findByLabelText('Follow-up question');
     await user.type(chatInput, 'First alpha question');
@@ -210,7 +268,7 @@ describe('App integration flows', () => {
     });
     expect(firstSignal?.aborted).toBe(false);
 
-    const drawerTrigger = screen.getAllByRole('button', { name: /Chat Sessions/i })[0];
+    const drawerTrigger = screen.getAllByRole('button', { name: /Chat/i })[0];
     await user.click(drawerTrigger);
 
     const drawer = container.querySelector('dialog.chat-drawer-dialog') as HTMLDialogElement;
@@ -240,143 +298,105 @@ describe('App integration flows', () => {
     expect(sentPayloads[1].verifiedCitations).toEqual([
       {
         id: 'cit-beta',
-        title: 'Beta Cuneiform Witness',
+        title: 'Beta Epigraphic Witness',
         url: 'https://example.org/beta-witness',
         sourcePlatform: 'OpenAlex',
       },
     ]);
-    expect(screen.getByRole('link', { name: /Beta Cuneiform Witness/i })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: /Beta Epigraphic Witness/i })).toHaveAttribute(
       'href',
       'https://example.org/beta-witness'
     );
   });
 
-  it('preserves Search Briefing activeTopic/activeReportId when switching to Linguistic Roots and reuses lifted cache', async () => {
+  it('shows a plain-language Cross-Verify failure alert with Retry and Run Search instead (never curated fallback)', async () => {
     const user = userEvent.setup();
-    const alphaReport = makeMinimalReport('report-ling', 'Hermes Trismegistus origins');
-    localStorage.setItem('prophecy_engine_history_v1', JSON.stringify([alphaReport]));
-
-    const linguisticPayloads: Record<string, unknown>[] = [];
-    const briefingPayload: FastSearchResponse = {
-      reportId: 'briefing-ugarit-123',
-      query: 'Ugaritic Baal Cycle tablets',
-      category: 'Ancient Archaeology',
+    const searchBriefing: FastSearchResponse = {
+      reportId: 'briefing-emerald-99',
+      query: 'Did Hermes Trismegistus write the Emerald Tablet',
+      category: 'All Categories',
       timestamp: '2026-12-17T00:00:00Z',
       retrievalStatus: 'Verified',
-      summary: 'Briefing on Ras Shamra clay tablets.',
-      keyTakeaways: ['Discovered at Ras Shamra in 1929'],
-      googleResults: [],
-      recommendedSources: [],
-      relatedTopics: [],
+      summary: 'Scholars trace the earliest extant Emerald Tablet text to Arabic Hermetica [1].',
+      keyTakeaways: ['Earliest witness appears in Kitab Sirr al-Khaliqa [1].'],
+      sources: [
+        {
+          title: 'Emerald Tablet',
+          url: 'https://en.wikipedia.org/wiki/Emerald_Tablet',
+          sourceType: 'Wikipedia',
+          origin: 'Wikipedia',
+          contentGranularity: 'full_text',
+          snippet: 'The Emerald Tablet is a compact cryptic Hermetic text.',
+        },
+        {
+          title: 'Arabic Hermetica Survey',
+          url: 'https://openalex.org/W555',
+          sourceType: 'Paper',
+          origin: 'OpenAlex',
+          contentGranularity: 'abstract',
+          snippet: 'Medieval Arabic provenance analysis.',
+        },
+      ],
+      coverage: [
+        { source: 'Wikipedia', status: 'ok', count: 1 },
+        { source: 'OpenAlex', status: 'ok', count: 1 },
+      ],
+      relatedTopics: ['Hermetica'],
     };
-
-    globalThis.fetch = vi.fn<typeof fetch>((input, init) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      if (url.includes('/api/v1/auth/session')) {
-        return Promise.resolve(makeAuthSessionResponse());
-      }
-      if (url.includes('/api/v1/search/briefing')) {
-        return Promise.resolve(
-          new Response(JSON.stringify({ searchResult: briefingPayload }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          })
-        );
-      }
-      if (url.includes('/api/v1/linguistic-roots')) {
-        if (init?.body) {
-          linguisticPayloads.push(JSON.parse(String(init.body)));
-        }
-        return Promise.resolve(
-          new Response(
-            JSON.stringify({
-              query: 'Ugaritic Baal Cycle tablets',
-              source: 'gemini-grounded',
-              evidenceSources: [
-                {
-                  title: 'Ugaritic Lexicon',
-                  url: 'https://openalex.org/W555',
-                  source: 'OpenAlex',
-                  snippet: 'Semitic root b-ʿ-l epigraphy.',
-                },
-              ],
-              roots: [
-                {
-                  term: 'Baal (b-ʿ-l)',
-                  stratum: 'Ancient',
-                  period: '1400-1200 BCE',
-                  rootEtymology: 'Northwest Semitic',
-                  originalMeaning: 'Lord, master, storm deity',
-                  modernDriftMeaning: 'Demonized grimoire entity',
-                  driftDelta: 'Polemical Demonization',
-                  scholarQuery: 'Ugaritic Baal Semitic root',
-                },
-              ],
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } }
-          )
-        );
-      }
-      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
-    });
-
-    render(<App />);
-
-    // Run Fast Search Briefing first
-    const combobox = await screen.findByRole('combobox', {
-      name: /Search claims, myths, figures, or manuscripts/i,
-    });
-    await user.clear(combobox);
-    await user.type(combobox, 'Ugaritic Baal Cycle tablets');
-    await user.click(screen.getByRole('button', { name: /^Search$/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText('Briefing on Ras Shamra clay tablets.')).toBeInTheDocument();
-    });
-
-    // Switch from Search Briefing tab -> Linguistic Roots & Drift
-    await user.click(screen.getByRole('tab', { name: /Linguistic Roots & Drift/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText('Baal (b-ʿ-l)')).toBeInTheDocument();
-    });
-    expect(linguisticPayloads).toHaveLength(1);
-    expect(linguisticPayloads[0].query).toBe('Ugaritic Baal Cycle tablets');
-
-    // Switch back to Search Briefing and again to Linguistic Roots -> reuses lifted cache (no refetch)
-    await user.click(screen.getByRole('tab', { name: /Google Search & Sources/i }));
-    await user.click(screen.getByRole('tab', { name: /Linguistic Roots & Drift/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText('Baal (b-ʿ-l)')).toBeInTheDocument();
-    });
-    expect(linguisticPayloads).toHaveLength(1);
-  });
-
-  it('allows dragging preference weight sliders in App without broken state', async () => {
-    const alphaReport = makeMinimalReport('report-sliders', 'Slider Resilience Check');
-    localStorage.setItem('prophecy_engine_history_v1', JSON.stringify([alphaReport]));
 
     globalThis.fetch = vi.fn<typeof fetch>((input) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url.includes('/api/v1/auth/session')) {
         return Promise.resolve(makeAuthSessionResponse());
       }
+      if (url.includes('/api/v1/evaluate/stream')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: 'Model service temporarily unavailable.' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      }
+      if (url.includes('/api/v1/search/briefing')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ searchResult: searchBriefing }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      }
       return Promise.reject(new Error(`Unexpected fetch: ${url}`));
     });
 
     render(<App />);
 
-    const occultSlider = (await screen.findByLabelText('Occult History')) as HTMLInputElement;
-    fireEvent.change(occultSlider, { target: { value: '88' } });
-    expect(occultSlider.value).toBe('88');
-    expect(screen.getAllByText('Slider Resilience Check').length).toBeGreaterThan(0);
+    const combobox = screen.getByRole('combobox');
+    await user.type(combobox, 'Did Hermes Trismegistus write the Emerald Tablet');
+    await user.click(screen.getByRole('button', { name: /^Cross-Verify$/i }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Cross-Verify could not complete');
+    expect(alert).toHaveTextContent('Model service temporarily unavailable.');
+    expect(alert).toHaveTextContent('No pre-saved placeholder dossier was substituted');
+    expect(screen.queryByText(/Curated Archive Fallback/i)).toBeNull();
+    expect(within(alert).getByRole('button', { name: /^Retry$/i })).toBeInTheDocument();
+
+    // Clicking 'Run Search instead' transitions cleanly to the grounded search briefing
+    await user.click(within(alert).getByRole('button', { name: /Run Search instead/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Scholars trace the earliest extant Emerald Tablet text/i)
+      ).toBeInTheDocument();
+    });
+    // Saved into history v2
+    const savedV2 = JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEY) || '[]');
+    expect(savedV2).toHaveLength(1);
+    expect(savedV2[0].mode).toBe('search');
   });
 
   it('opens AuthLoginModal on 401 and signs in via /api/v1/auth/login', async () => {
     const user = userEvent.setup();
-    const alphaReport = makeMinimalReport('report-auth', 'Protected Claim Check');
-    localStorage.setItem('prophecy_engine_history_v1', JSON.stringify([alphaReport]));
 
     globalThis.fetch = vi.fn<typeof fetch>((input) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -404,14 +424,10 @@ describe('App integration flows', () => {
 
     render(<App />);
 
-    const combobox = await screen.findByRole('combobox', {
-      name: /Search claims, myths, figures, or manuscripts/i,
-    });
-    await user.clear(combobox);
+    const combobox = screen.getByRole('combobox');
     await user.type(combobox, 'Emerald Tablet');
     await user.click(screen.getByRole('button', { name: /^Search$/i }));
 
-    // 401 triggers AuthLoginModal automatically
     const tokenInput = await screen.findByLabelText(/API Access Token/i);
     const modalDialog = tokenInput.closest('dialog') as HTMLDialogElement;
     await user.type(tokenInput, 'my-server-token');
@@ -420,33 +436,5 @@ describe('App integration flows', () => {
     await waitFor(() => {
       expect(modalDialog).not.toHaveAttribute('open');
     });
-  });
-
-  it('displays explicit fallback warning banner when /api/v1/evaluate falls back to a curated dossier', async () => {
-    const user = userEvent.setup();
-
-    globalThis.fetch = vi.fn<typeof fetch>((input) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      if (url.includes('/api/v1/auth/session')) {
-        return Promise.resolve(makeAuthSessionResponse());
-      }
-      return Promise.reject(new Error('503 Service Unavailable'));
-    });
-
-    render(<App />);
-
-    const combobox = await screen.findByRole('combobox', {
-      name: /Search claims, myths, figures, or manuscripts/i,
-    });
-    await user.clear(combobox);
-    await user.type(combobox, 'hermes-trismegistus-emerald-tablet');
-    await user.click(screen.getByRole('button', { name: /Cross-Verify/i }));
-
-    const fallbackBanner = await screen.findByRole('status');
-    expect(fallbackBanner).toHaveTextContent('Curated Archive Fallback Active');
-    expect(fallbackBanner).toHaveTextContent('503 Service Unavailable');
-
-    await user.click(screen.getByRole('button', { name: /Dismiss fallback notice/i }));
-    expect(screen.queryByText('Curated Archive Fallback Active')).toBeNull();
   });
 });

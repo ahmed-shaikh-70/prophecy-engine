@@ -1,9 +1,26 @@
 import React, { useEffect, useId, useRef } from 'react';
-import { X, ExternalLink, ShieldCheck, FileText, Compass } from 'lucide-react';
-import { SourceCitation } from '../types/prophecy';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Compass,
+  ExternalLink,
+  FileText,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
+import type { SourceCitation } from '../types/prophecy';
+import {
+  GROUNDING_LEAD,
+  GROUNDING_VERIFIED,
+  authorityBadgeClass,
+  authorityLabel,
+  granularityLabel,
+  groundingBadge,
+  resolveGroundingTier,
+} from '../utils/groundingDisplay';
 import { sanitizeHttpUrl } from '../utils/sanitizeUrl';
 
-interface SourceContextModalProps {
+export interface SourceContextModalProps {
   source: SourceCitation | null;
   onClose: () => void;
 }
@@ -21,6 +38,19 @@ function isOutsideDialogRect(
     clientY < rect.top ||
     clientY > rect.bottom
   );
+}
+
+function getStanceBadge(stance: string): string {
+  switch (stance) {
+    case 'Supports':
+      return 'bg-emerald-500/10 text-emerald-300 border-emerald-600/30';
+    case 'Refutes':
+      return 'bg-rose-500/10 text-rose-300 border-rose-600/30';
+    case 'Debunked':
+      return 'bg-red-500/10 text-red-300 border-red-600/30';
+    default:
+      return 'bg-stone-500/10 text-stone-300 border-stone-600/30';
+  }
 }
 
 export const SourceContextModal: React.FC<SourceContextModalProps> = ({ source, onClose }) => {
@@ -54,32 +84,6 @@ export const SourceContextModal: React.FC<SourceContextModalProps> = ({ source, 
     }
   }, [isOpen]);
 
-  const getTierColor = (tier: number) => {
-    switch (tier) {
-      case 1:
-        return 'text-emerald-400 bg-emerald-950/60 border-emerald-700/50';
-      case 2:
-        return 'text-sky-400 bg-sky-950/60 border-sky-700/50';
-      case 3:
-        return 'text-amber-400 bg-amber-950/60 border-amber-700/50';
-      default:
-        return 'text-rose-400 bg-rose-950/60 border-rose-700/50';
-    }
-  };
-
-  const getStanceBadge = (stance: string) => {
-    switch (stance) {
-      case 'Supports':
-        return 'bg-emerald-500/10 text-emerald-300 border-emerald-600/30';
-      case 'Refutes':
-        return 'bg-rose-500/10 text-rose-300 border-rose-600/30';
-      case 'Debunked':
-        return 'bg-red-500/10 text-red-300 border-red-600/30';
-      default:
-        return 'bg-stone-500/10 text-stone-300 border-stone-600/30';
-    }
-  };
-
   const handlePointerStart = (
     e: React.PointerEvent<HTMLDialogElement> | React.MouseEvent<HTMLDialogElement>
   ) => {
@@ -106,8 +110,28 @@ export const SourceContextModal: React.FC<SourceContextModalProps> = ({ source, 
     }
   };
 
-  const safeOnlineSourceUrl = source ? sanitizeHttpUrl(source.onlineSourceUrl) : undefined;
-  const safeArchiveRefUrl = source ? sanitizeHttpUrl(source.urlOrArchiveRef) : undefined;
+  const tier = source ? resolveGroundingTier(source) : null;
+  const isVerifiedQuote = tier === GROUNDING_VERIFIED;
+  const isUnverifiedLead = tier === GROUNDING_LEAD;
+  const badge = tier ? groundingBadge(tier) : null;
+  const granLabel = source ? granularityLabel(source.contentGranularity) : null;
+
+  // Quarantined Unverified Leads never display external links, stance badges, or scores.
+  const safeOnlineSourceUrl =
+    source && !isUnverifiedLead ? sanitizeHttpUrl(source.onlineSourceUrl) : undefined;
+  const safeArchiveRefUrl =
+    source && !isUnverifiedLead ? sanitizeHttpUrl(source.urlOrArchiveRef) : undefined;
+
+  const preceding = source?.precedingTwoParagraphs?.filter((p) => p && p.trim()) ?? [];
+  const following = source?.followingTwoParagraphs?.filter((p) => p && p.trim()) ?? [];
+  const hasAdjacentParagraphs = isVerifiedQuote && (preceding.length > 0 || following.length > 0);
+
+  const hasRetrievalScores =
+    Boolean(source) &&
+    !isUnverifiedLead &&
+    (source?.bm25Score != null ||
+      source?.denseVectorScore != null ||
+      source?.crossEncoderScore != null);
 
   return (
     <dialog
@@ -135,36 +159,68 @@ export const SourceContextModal: React.FC<SourceContextModalProps> = ({ source, 
       onMouseDown={handlePointerStart}
       onClick={handleDialogClick}
     >
-      {source && (
+      {source && badge && (
         <div className="bg-stone-900 border border-stone-700/90 rounded-xl w-full p-6 text-stone-200 shadow-2xl overflow-y-auto max-h-[92vh] space-y-5">
           {/* Header */}
           <div className="flex items-start justify-between border-b border-stone-800 pb-4">
-            <div className="space-y-1 pr-4">
+            <div className="space-y-1.5 pr-4">
               <div className="flex items-center gap-2 flex-wrap">
                 <span
-                  className={`text-[11px] font-mono px-2 py-0.5 rounded border uppercase tracking-wider ${getTierColor(
+                  title="Source authority"
+                  className={`text-[11px] font-mono px-2 py-0.5 rounded border ${authorityBadgeClass(
                     source.tier
                   )}`}
                 >
-                  {source.tierLabel}
+                  {authorityLabel(source.tier)}
                 </span>
                 <span
-                  className={`text-[11px] font-mono px-2 py-0.5 rounded border uppercase tracking-wider ${getStanceBadge(
-                    source.stance
-                  )}`}
+                  title="Grounding status"
+                  className={`inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded border ${badge.cls}`}
                 >
-                  Stance: {source.stance}
+                  {isVerifiedQuote ? (
+                    <CheckCircle2 className="w-3 h-3" />
+                  ) : isUnverifiedLead ? (
+                    <AlertTriangle className="w-3 h-3" />
+                  ) : (
+                    <FileText className="w-3 h-3" />
+                  )}
+                  <span>{badge.label}</span>
                 </span>
-                <span className="text-xs font-mono text-stone-400">
-                  Era: {source.yearOrEra}
-                </span>
+                {granLabel && !isUnverifiedLead && (
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded border border-stone-700 bg-stone-950 text-stone-300">
+                    {granLabel}
+                  </span>
+                )}
+                {!isUnverifiedLead && source.stance && (
+                  <span
+                    className={`text-[11px] font-mono px-2 py-0.5 rounded border ${getStanceBadge(
+                      source.stance
+                    )}`}
+                  >
+                    Stance: {source.stance}
+                  </span>
+                )}
+                {source.yearOrEra && (
+                  <span className="text-xs font-mono text-stone-400">
+                    Era / Year: {source.yearOrEra}
+                  </span>
+                )}
               </div>
-              <h3 id={headingId} className="font-serif font-bold text-xl text-stone-100 pt-1 leading-snug">
+              <h3
+                id={headingId}
+                className="font-serif font-bold text-xl text-stone-100 pt-1 leading-snug"
+              >
                 {source.title}
               </h3>
               <p className="text-xs text-stone-400 font-sans">
-                Author / Scribe: <span className="text-stone-300 font-medium">{source.authorOrSource}</span> · Work:{' '}
-                <span className="italic text-stone-300">{source.work}</span>
+                Author / Source:{' '}
+                <span className="text-stone-300 font-medium">{source.authorOrSource}</span>
+                {source.work ? (
+                  <>
+                    {' '}
+                    · Work: <span className="italic text-stone-300">{source.work}</span>
+                  </>
+                ) : null}
               </p>
             </div>
             <button
@@ -172,113 +228,130 @@ export const SourceContextModal: React.FC<SourceContextModalProps> = ({ source, 
               type="button"
               autoFocus
               onClick={requestClose}
-              className="text-stone-400 hover:text-stone-200 p-1.5 rounded-lg hover:bg-stone-800 transition-colors cursor-pointer"
+              className="text-stone-400 hover:text-stone-200 p-1.5 rounded-lg hover:bg-stone-800 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
               aria-label="Close modal"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
 
-          {/* Hybrid Search (BM25 + Dense) & Reranker Telemetry Bar */}
-          <div className="p-3 rounded-lg bg-stone-950/90 border border-stone-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-            <div
-              className={`flex items-center gap-2 ${
-                source.crossEncoderScore != null ? 'text-emerald-400' : 'text-stone-400'
-              }`}
-            >
-              <ShieldCheck className="w-4 h-4" />
+          {/* Quarantined Notice for Unverified Leads */}
+          {isUnverifiedLead && (
+            <div className="p-3.5 rounded-lg bg-stone-950/90 border border-stone-700 text-xs text-stone-300 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-stone-400 shrink-0 mt-0.5" />
               <span>
-                {source.crossEncoderScore != null
-                  ? 'Reranker Scored (Retrieved Chunk Telemetry)'
-                  : 'Live Reranker Telemetry: Not Scored'}
+                This item is a quarantined lead to check manually. It was not retrieved or verified
+                against live corpus text, so quotation marks, stance tags, links, and retrieval
+                scores are omitted.
               </span>
             </div>
-            <div className="flex items-center gap-3 text-stone-400">
-              <span>
-                BM25 Sparse:{' '}
-                <strong className="text-amber-300">
-                  {source.bm25Score != null ? source.bm25Score.toFixed(2) : 'N/A'}
-                </strong>
-              </span>
-              <span>·</span>
-              <span>
-                Dense Vector:{' '}
-                <strong className="text-sky-300">
-                  {source.denseVectorScore != null ? source.denseVectorScore.toFixed(2) : 'N/A'}
-                </strong>
-              </span>
-              <span>·</span>
-              <span>
-                Reranker:{' '}
-                <strong className="text-emerald-300">
-                  {source.crossEncoderScore != null ? source.crossEncoderScore.toFixed(2) : 'N/A'}
-                </strong>
-              </span>
-            </div>
-          </div>
+          )}
 
-          {/* Context Window Inflation: Real Retrieved Preceding/Following Paragraphs */}
-          <div className="space-y-3 p-4 rounded-xl bg-stone-950/70 border border-stone-800">
-            <div className="flex items-center justify-between border-b border-stone-800 pb-2">
-              <span className="text-xs font-mono uppercase tracking-wider text-amber-400 font-semibold flex items-center gap-1.5">
-                <Compass className="w-3.5 h-3.5" />
-                Retrieved Hermeneutic Window (±2 Paragraphs)
-              </span>
-              <span className="text-[10px] font-mono text-stone-500">
-                {source.precedingTwoParagraphs?.length || source.followingTwoParagraphs?.length
-                  ? 'Full-Text Adjacent Context'
-                  : 'Excerpt Only'}
-              </span>
-            </div>
-
-            {/* Preceding Paragraphs */}
-            <div className="space-y-2 pl-3 border-l-2 border-stone-700 text-xs text-stone-400 font-sans leading-relaxed">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-stone-500 block">
-                [Preceding Paragraphs · Context Before]
-              </span>
-              {source.precedingTwoParagraphs && source.precedingTwoParagraphs.length > 0 ? (
-                source.precedingTwoParagraphs.map((para, i) => (
-                  <p key={i} className="text-stone-300/90">
-                    {para}
-                  </p>
-                ))
-              ) : (
-                <p className="text-stone-500 italic">No adjacent full-text paragraphs retrieved.</p>
-              )}
-            </div>
-
-            {/* Primary Matched Excerpt */}
-            <div className="space-y-1.5 my-2">
-              <div className="flex items-center gap-2 text-amber-400 text-[11px] font-mono uppercase tracking-wider font-semibold">
-                <FileText className="w-3.5 h-3.5" />
-                [Matched Target Passage · Primary Excerpt]
+          {/* Retrieval Scoring Bar (only when scores exist and not an Unverified Lead) */}
+          {hasRetrievalScores && (
+            <div className="p-3 rounded-lg bg-stone-950/90 border border-stone-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+              <div className="flex items-center gap-2 text-emerald-400">
+                <ShieldCheck className="w-4 h-4" />
+                <span>Retrieval Ranking Telemetry</span>
               </div>
-              <blockquote className="p-4 rounded-lg bg-amber-950/25 border-l-4 border-amber-500 text-stone-100 font-scholarly text-base sm:text-lg italic leading-relaxed shadow-inner">
-                "{source.primaryExcerpt}"
-              </blockquote>
+              <div className="flex items-center gap-3 text-stone-400 flex-wrap">
+                {source.bm25Score != null && (
+                  <span>
+                    Lexical (BM25):{' '}
+                    <strong className="text-amber-300">{source.bm25Score.toFixed(2)}</strong>
+                  </span>
+                )}
+                {source.denseVectorScore != null && (
+                  <span>
+                    Similarity:{' '}
+                    <strong className="text-sky-300">{source.denseVectorScore.toFixed(2)}</strong>
+                  </span>
+                )}
+                {source.crossEncoderScore != null && (
+                  <span>
+                    Relevance:{' '}
+                    <strong className="text-emerald-300">
+                      {source.crossEncoderScore.toFixed(2)}
+                    </strong>
+                  </span>
+                )}
+              </div>
             </div>
+          )}
 
-            {/* Following Paragraphs */}
-            <div className="space-y-2 pl-3 border-l-2 border-stone-700 text-xs text-stone-400 font-sans leading-relaxed">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-stone-500 block">
-                [Following Paragraphs · Context After]
-              </span>
-              {source.followingTwoParagraphs && source.followingTwoParagraphs.length > 0 ? (
-                source.followingTwoParagraphs.map((para, i) => (
-                  <p key={i} className="text-stone-300/90">
-                    {para}
+          {/* Evidence Passage / Summary Section */}
+          <div className="space-y-3 p-4 rounded-xl bg-stone-950/70 border border-stone-800">
+            {isVerifiedQuote ? (
+              <>
+                <div className="flex items-center justify-between border-b border-stone-800 pb-2">
+                  <span className="text-xs font-mono uppercase tracking-wider text-emerald-400 font-semibold flex items-center gap-1.5">
+                    <Compass className="w-3.5 h-3.5" />
+                    Verified Direct Quote
+                  </span>
+                  <span className="text-[10px] font-mono text-stone-400">
+                    {hasAdjacentParagraphs ? 'Full-text passage with context' : 'Full-text excerpt'}
+                  </span>
+                </div>
+
+                {preceding.length > 0 && (
+                  <div className="space-y-2 pl-3 border-l-2 border-stone-700 text-xs text-stone-300 font-sans leading-relaxed">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-stone-500 block">
+                      Preceding context
+                    </span>
+                    {preceding.map((para, i) => (
+                      <p key={i}>{para}</p>
+                    ))}
+                  </div>
+                )}
+
+                <blockquote className="p-4 rounded-lg bg-emerald-950/20 border-l-4 border-emerald-500 text-stone-100 font-scholarly text-base sm:text-lg italic leading-relaxed shadow-inner">
+                  "{source.primaryExcerpt}"
+                </blockquote>
+
+                {following.length > 0 && (
+                  <div className="space-y-2 pl-3 border-l-2 border-stone-700 text-xs text-stone-300 font-sans leading-relaxed">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-stone-500 block">
+                      Following context
+                    </span>
+                    {following.map((para, i) => (
+                      <p key={i}>{para}</p>
+                    ))}
+                  </div>
+                )}
+              </>
+            ) : isUnverifiedLead ? (
+              <>
+                <span className="text-[11px] font-mono uppercase tracking-wider text-stone-400 block font-semibold">
+                  Lead Note (Unverified)
+                </span>
+                {source.primaryExcerpt && (
+                  <p className="text-sm text-stone-300 font-sans leading-relaxed">
+                    {source.primaryExcerpt}
                   </p>
-                ))
-              ) : (
-                <p className="text-stone-500 italic">No adjacent full-text paragraphs retrieved.</p>
-              )}
-            </div>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="flex items-center justify-between border-b border-stone-800 pb-2">
+                  <span className="text-xs font-mono uppercase tracking-wider text-sky-400 font-semibold flex items-center gap-1.5">
+                    <FileText className="w-3.5 h-3.5" />
+                    Summary from retrieved abstract/snippet
+                  </span>
+                  {granLabel && (
+                    <span className="text-[10px] font-mono text-stone-400">{granLabel}</span>
+                  )}
+                </div>
+                <p className="text-sm sm:text-base text-stone-200 font-sans leading-relaxed">
+                  {source.primaryExcerpt}
+                </p>
+              </>
+            )}
 
-            {/* Surrounding Context & Extended Notes */}
+            {/* Surrounding Context & Extended Notes (only when non-empty) */}
             {(source.surroundingContext || source.extendedContextWindow) && (
               <div className="pt-3 border-t border-stone-800/80 space-y-2 text-xs text-stone-300">
                 <span className="text-[10px] font-mono uppercase tracking-wider text-stone-500 block">
-                  Scholarly Context Notes
+                  Context Notes
                 </span>
                 {source.surroundingContext && (
                   <p className="text-stone-300 leading-relaxed">{source.surroundingContext}</p>
@@ -291,48 +364,53 @@ export const SourceContextModal: React.FC<SourceContextModalProps> = ({ source, 
             )}
           </div>
 
-          {/* Manuscript Catalog & Translation Notes */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
-            {source.manuscriptOrCatalogId && (
-              <div className="p-3 rounded-lg bg-stone-950/50 border border-stone-800 space-y-1">
-                <span className="text-stone-400 font-mono uppercase tracking-wider text-[10px] block">
-                  Physical Shelfmark / Catalog ID
-                </span>
-                <p className="text-amber-200 font-mono font-medium">
-                  {source.manuscriptOrCatalogId}
-                </p>
-              </div>
-            )}
+          {/* Metadata Cards */}
+          {(source.manuscriptOrCatalogId ||
+            source.sourcePlatform ||
+            source.translationNotes ||
+            source.methodologyOrProvenance) && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
+              {source.manuscriptOrCatalogId && (
+                <div className="p-3 rounded-lg bg-stone-950/50 border border-stone-800 space-y-1">
+                  <span className="text-stone-400 font-mono uppercase tracking-wider text-[10px] block">
+                    Catalog ID / Identifier
+                  </span>
+                  <p className="text-amber-200 font-mono font-medium">
+                    {source.manuscriptOrCatalogId}
+                  </p>
+                </div>
+              )}
 
-            {source.sourcePlatform && (
-              <div className="p-3 rounded-lg bg-stone-950/50 border border-stone-800 space-y-1">
-                <span className="text-stone-400 font-mono uppercase tracking-wider text-[10px] block">
-                  Online Archive / Google Source Platform
-                </span>
-                <p className="text-sky-300 font-medium">{source.sourcePlatform}</p>
-              </div>
-            )}
+              {source.sourcePlatform && (
+                <div className="p-3 rounded-lg bg-stone-950/50 border border-stone-800 space-y-1">
+                  <span className="text-stone-400 font-mono uppercase tracking-wider text-[10px] block">
+                    Retrieval Corpus / Platform
+                  </span>
+                  <p className="text-sky-300 font-medium">{source.sourcePlatform}</p>
+                </div>
+              )}
 
-            {source.translationNotes && (
-              <div className="p-3 rounded-lg bg-stone-950/50 border border-stone-800 space-y-1">
-                <span className="text-stone-400 font-mono uppercase tracking-wider text-[10px] block">
-                  Philology &amp; Translation Notes
-                </span>
-                <p className="text-stone-300">{source.translationNotes}</p>
-              </div>
-            )}
+              {source.translationNotes && (
+                <div className="p-3 rounded-lg bg-stone-950/50 border border-stone-800 space-y-1">
+                  <span className="text-stone-400 font-mono uppercase tracking-wider text-[10px] block">
+                    Translation &amp; Textual Notes
+                  </span>
+                  <p className="text-stone-300">{source.translationNotes}</p>
+                </div>
+              )}
 
-            {source.methodologyOrProvenance && (
-              <div className="p-3 rounded-lg bg-stone-950/50 border border-stone-800 space-y-1">
-                <span className="text-stone-400 font-mono uppercase tracking-wider text-[10px] block">
-                  Methodology / Archaeological Provenance
-                </span>
-                <p className="text-stone-300">{source.methodologyOrProvenance}</p>
-              </div>
-            )}
-          </div>
+              {source.methodologyOrProvenance && (
+                <div className="p-3 rounded-lg bg-stone-950/50 border border-stone-800 space-y-1">
+                  <span className="text-stone-400 font-mono uppercase tracking-wider text-[10px] block">
+                    Methodology / Provenance
+                  </span>
+                  <p className="text-stone-300">{source.methodologyOrProvenance}</p>
+                </div>
+              )}
+            </div>
+          )}
 
-          {/* Footer with Google / Online Archive link & actions */}
+          {/* Footer with Sanitized Source Link & Close Action */}
           <div className="flex items-center justify-between pt-3 border-t border-stone-800 text-xs flex-wrap gap-2">
             <div className="flex items-center gap-3">
               {safeOnlineSourceUrl && (
@@ -340,9 +418,11 @@ export const SourceContextModal: React.FC<SourceContextModalProps> = ({ source, 
                   href={safeOnlineSourceUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 rounded border border-amber-600/40 font-mono transition-colors"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 rounded border border-amber-600/40 font-mono transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
                 >
-                  <span>Read Original Text on {source.sourcePlatform || 'Google / Web Archive'}</span>
+                  <span>
+                    Open Source{source.sourcePlatform ? ` on ${source.sourcePlatform}` : ''}
+                  </span>
                   <ExternalLink className="w-3.5 h-3.5" />
                 </a>
               )}
@@ -352,9 +432,9 @@ export const SourceContextModal: React.FC<SourceContextModalProps> = ({ source, 
                   href={safeArchiveRefUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 text-amber-400 hover:text-amber-300 font-mono transition-colors"
+                  className="inline-flex items-center gap-1.5 text-amber-400 hover:text-amber-300 font-mono transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 rounded"
                 >
-                  <span>Archive DOI Reference</span>
+                  <span>Open Reference</span>
                   <ExternalLink className="w-3.5 h-3.5" />
                 </a>
               )}
@@ -363,7 +443,7 @@ export const SourceContextModal: React.FC<SourceContextModalProps> = ({ source, 
             <button
               type="button"
               onClick={requestClose}
-              className="px-4 py-2 bg-stone-800 hover:bg-stone-700 text-stone-200 rounded-lg transition-colors font-semibold ml-auto cursor-pointer"
+              className="px-4 py-2 bg-stone-800 hover:bg-stone-700 text-stone-200 rounded-lg transition-colors font-semibold ml-auto cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
             >
               Close Inspector
             </button>

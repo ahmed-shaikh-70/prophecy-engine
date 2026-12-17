@@ -2,26 +2,30 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   Download,
   FileText,
+  Globe,
   HelpCircle,
   History,
+  Layers,
   Lock,
   LogOut,
   MessageSquare,
   Scale,
   ShieldCheck,
 } from 'lucide-react';
-import { AuthSessionStatus, ProphecyReport } from '../types/prophecy';
+import type { AuthSessionStatus, HistoryEntry, ProphecyReport } from '../types/prophecy';
 
-interface NavbarProps {
+export interface NavbarProps {
   onOpenHierarchyGuide: () => void;
   onExportMarkdown: () => void;
   onPrintReport: () => void;
-  historyReports: ProphecyReport[];
-  onSelectHistoricalReport: (report: ProphecyReport) => void;
+  historyEntries: HistoryEntry[];
+  onSelectHistoryEntry: (entry: HistoryEntry) => void;
+  activeHistoryKey?: string | null;
   currentReport: ProphecyReport | null;
   chatSessionCount: number;
   isChatDrawerOpen: boolean;
   onOpenChatDrawer: () => void;
+  onGoHome?: () => void;
   authStatus?: AuthSessionStatus;
   onOpenAuthModal?: () => void;
   onLogout?: () => void;
@@ -31,12 +35,14 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenHierarchyGuide,
   onExportMarkdown,
   onPrintReport,
-  historyReports,
-  onSelectHistoricalReport,
+  historyEntries,
+  onSelectHistoryEntry,
+  activeHistoryKey,
   currentReport,
   chatSessionCount,
   isChatDrawerOpen,
   onOpenChatDrawer,
+  onGoHome,
   authStatus,
   onOpenAuthModal,
   onLogout,
@@ -71,13 +77,13 @@ export const Navbar: React.FC<NavbarProps> = ({
   }, [isHistoryOpen]);
 
   const focusHistoryItem = (index: number) => {
-    if (historyReports.length === 0) return;
-    const bounded = (index + historyReports.length) % historyReports.length;
+    if (historyEntries.length === 0) return;
+    const bounded = (index + historyEntries.length) % historyEntries.length;
     historyItemRefs.current[bounded]?.focus();
   };
 
   const handleHistoryTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (historyReports.length === 0) return;
+    if (historyEntries.length === 0) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (isHistoryOpen) {
@@ -88,7 +94,7 @@ export const Navbar: React.FC<NavbarProps> = ({
       }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      const lastIdx = historyReports.length - 1;
+      const lastIdx = historyEntries.length - 1;
       if (isHistoryOpen) {
         focusHistoryItem(lastIdx);
       } else {
@@ -120,7 +126,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         break;
       case 'End':
         e.preventDefault();
-        focusHistoryItem(historyReports.length - 1);
+        focusHistoryItem(historyEntries.length - 1);
         break;
       case 'Escape':
         e.preventDefault();
@@ -135,46 +141,70 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   return (
     <header className="border-b border-stone-800 bg-stone-950/90 backdrop-blur-md sticky top-0 z-40">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-18 flex items-center justify-between">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-18 flex items-center justify-between gap-2">
         {/* Brand */}
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
-            <Scale className="w-5 h-5" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="font-display font-extrabold text-xl tracking-wider text-stone-100">
-                PROPHECY ENGINE
-              </span>
-              <span className="text-[10px] font-mono text-amber-400 px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-800/60">
-                v2.0 UNIFIED
-              </span>
-            </div>
-            <p className="text-xs text-stone-400 font-sans tracking-wide">
-              Scholarly 4-Pillar Cross-Evaluation &amp; Epistemic Synthesis
-            </p>
-          </div>
+        <div className="flex items-center gap-3 min-w-0">
+          {onGoHome ? (
+            <button
+              type="button"
+              onClick={onGoHome}
+              aria-label="Prophecy Engine home"
+              className="flex items-center gap-3 text-left group cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-400 rounded-lg"
+            >
+              <div className="w-10 h-10 rounded-lg bg-amber-500/10 border border-amber-500/30 group-hover:border-amber-400/60 flex items-center justify-center text-amber-400 shrink-0 transition-colors">
+                <Scale className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="font-display font-extrabold text-xl tracking-wider text-stone-100 group-hover:text-amber-200 transition-colors">
+                    PROPHECY ENGINE
+                  </span>
+                </div>
+                <p className="text-xs text-stone-400 font-sans tracking-wide truncate">
+                  Open-Corpus Search &amp; 4-Lens Cross-Verify
+                </p>
+              </div>
+            </button>
+          ) : (
+            <>
+              <div className="w-10 h-10 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
+                <Scale className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="font-display font-extrabold text-xl tracking-wider text-stone-100">
+                    PROPHECY ENGINE
+                  </span>
+                </div>
+                <p className="text-xs text-stone-400 font-sans tracking-wide truncate">
+                  Open-Corpus Search &amp; 4-Lens Cross-Verify
+                </p>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Action Controls */}
-        <div className="flex items-center gap-2">
-          {/* Chat Sessions Drawer Trigger */}
-          <button
-            type="button"
-            onClick={onOpenChatDrawer}
-            aria-haspopup="dialog"
-            aria-expanded={isChatDrawerOpen}
-            aria-label={`Chat Sessions (${chatSessionCount})`}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 text-amber-300 hover:text-amber-200 border border-amber-700/50 text-xs font-mono transition-colors cursor-pointer"
-          >
-            <MessageSquare className="w-3.5 h-3.5 text-amber-400" />
-            <span className="hidden sm:inline">Chat Sessions</span>
-            <span className="px-1.5 py-0.2 rounded bg-amber-600/25 text-amber-200 text-[10px] font-bold">
-              {chatSessionCount}
-            </span>
-          </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Chat Sessions Drawer Trigger — hidden until a real session exists */}
+          {chatSessionCount > 0 && (
+            <button
+              type="button"
+              onClick={onOpenChatDrawer}
+              aria-haspopup="dialog"
+              aria-expanded={isChatDrawerOpen}
+              aria-label={`Chat Sessions (${chatSessionCount})`}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 text-amber-300 hover:text-amber-200 border border-amber-700/50 text-xs font-mono transition-colors cursor-pointer"
+            >
+              <MessageSquare className="w-3.5 h-3.5 text-amber-400" />
+              <span className="hidden sm:inline">Chat Sessions</span>
+              <span className="px-1.5 py-0.2 rounded bg-amber-600/25 text-amber-200 text-[10px] font-bold">
+                {chatSessionCount}
+              </span>
+            </button>
+          )}
 
-          {/* Epistemological Rules Button */}
+          {/* Source Hierarchy & Grounding Guide */}
           <button
             type="button"
             onClick={onOpenHierarchyGuide}
@@ -219,8 +249,8 @@ export const Navbar: React.FC<NavbarProps> = ({
             )
           )}
 
-          {/* History Dropdown if available */}
-          {historyReports.length > 0 && (
+          {/* Unified History Dropdown (Search briefings + Cross-Verify dossiers) */}
+          {historyEntries.length > 0 && (
             <div className="relative" ref={historyContainerRef}>
               <button
                 ref={historyTriggerRef}
@@ -230,19 +260,19 @@ export const Navbar: React.FC<NavbarProps> = ({
                 aria-haspopup="menu"
                 aria-expanded={isHistoryOpen}
                 aria-controls={isHistoryOpen ? historyMenuId : undefined}
-                aria-label={`Search History (${historyReports.length})`}
+                aria-label={`Search History (${historyEntries.length})`}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 text-stone-300 hover:text-stone-100 border border-stone-800 text-xs font-medium transition-colors cursor-pointer"
-                title="Search History"
+                title="Recent Searches & Cross-Verifications"
               >
                 <History className="w-3.5 h-3.5 text-stone-400" />
-                <span className="hidden md:inline">History ({historyReports.length})</span>
+                <span className="hidden md:inline">History ({historyEntries.length})</span>
               </button>
 
               {isHistoryOpen && (
                 <div
                   id={historyMenuId}
                   role="menu"
-                  aria-label="Recent Evaluations"
+                  aria-label="Recent Searches and Cross-Verifications"
                   onKeyDown={(e) => {
                     if (e.key === 'Escape') {
                       e.preventDefault();
@@ -250,43 +280,58 @@ export const Navbar: React.FC<NavbarProps> = ({
                       historyTriggerRef.current?.focus();
                     }
                   }}
-                  className="absolute right-0 mt-2 w-72 bg-stone-900 border border-stone-700 rounded-lg shadow-2xl p-2 z-50"
+                  className="absolute right-0 mt-2 w-80 bg-stone-900 border border-stone-700 rounded-lg shadow-2xl p-2 z-50"
                 >
                   <span className="text-[10px] font-mono uppercase tracking-wider text-stone-400 px-2 py-1 block">
-                    Recent Evaluations
+                    Recent Investigations
                   </span>
-                  <div className="max-h-60 overflow-y-auto space-y-1">
-                    {historyReports.map((h, idx) => (
-                      <button
-                        ref={(el) => {
-                          historyItemRefs.current[idx] = el;
-                        }}
-                        type="button"
-                        role="menuitem"
-                        tabIndex={-1}
-                        key={h.id}
-                        onClick={() => {
-                          onSelectHistoricalReport(h);
-                          setIsHistoryOpen(false);
-                          historyTriggerRef.current?.focus();
-                        }}
-                        onKeyDown={(e) => handleHistoryItemKeyDown(e, idx)}
-                        className={`w-full text-left p-2 rounded text-xs transition-colors truncate block cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-400 ${
-                          currentReport?.id === h.id
-                            ? 'bg-amber-600/20 text-amber-300 font-medium'
-                            : 'text-stone-300 hover:bg-stone-800 focus:bg-stone-800'
-                        }`}
-                      >
-                        {h.query}
-                      </button>
-                    ))}
+                  <div className="max-h-64 overflow-y-auto space-y-1">
+                    {historyEntries.map((entry, idx) => {
+                      const entryKey = `${entry.mode}:${entry.id}`;
+                      const isActive = activeHistoryKey === entryKey;
+                      return (
+                        <button
+                          ref={(el) => {
+                            historyItemRefs.current[idx] = el;
+                          }}
+                          type="button"
+                          role="menuitem"
+                          tabIndex={-1}
+                          key={entryKey}
+                          onClick={() => {
+                            onSelectHistoryEntry(entry);
+                            setIsHistoryOpen(false);
+                            historyTriggerRef.current?.focus();
+                          }}
+                          onKeyDown={(e) => handleHistoryItemKeyDown(e, idx)}
+                          className={`w-full text-left p-2 rounded text-xs transition-colors flex items-center gap-2 cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                            isActive
+                              ? 'bg-amber-600/20 text-amber-200 font-medium'
+                              : 'text-stone-300 hover:bg-stone-800 focus:bg-stone-800'
+                          }`}
+                        >
+                          {entry.mode === 'search' ? (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-950/80 border border-sky-700/60 text-sky-300 text-[10px] font-mono shrink-0">
+                              <Globe className="w-2.5 h-2.5" />
+                              Search
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-950/80 border border-amber-700/60 text-amber-300 text-[10px] font-mono shrink-0">
+                              <Layers className="w-2.5 h-2.5" />
+                              Cross-Verify
+                            </span>
+                          )}
+                          <span className="truncate flex-1">{entry.query}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}
             </div>
           )}
 
-          {/* Export Dossier */}
+          {/* Export Dossier (shown when a Cross-Verify dossier is loaded) */}
           {currentReport && (
             <div className="flex items-center gap-1.5">
               <button

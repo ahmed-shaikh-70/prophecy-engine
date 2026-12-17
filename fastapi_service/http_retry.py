@@ -1,4 +1,4 @@
-﻿import copy
+import copy
 import ipaddress
 import logging
 import re
@@ -15,7 +15,8 @@ from . import storage
 
 logger = logging.getLogger(__name__)
 
-RETRYABLE_STATUS_CODES: Tuple[int, ...] = (429, 502, 503, 504)
+# Never retry 404 or 429 (fail fast to overlapping free adapters instead of compounding rate limits).
+RETRYABLE_STATUS_CODES: Tuple[int, ...] = (502, 503, 504)
 SAFE_ALLOWED_METHODS = frozenset(["GET", "HEAD", "OPTIONS"])
 MAX_RETRY_AFTER_SECONDS: float = 5.0
 DEFAULT_MAX_BYTES: int = 262144
@@ -62,11 +63,11 @@ def _validate_ip_is_public(
         raise SSRFBlockedError(f"Blocked non-public IP destination for host '{host_label}': {ip_obj}")
 
 
-def validate_public_url(url: str) -> str:
+def validate_url_syntax_and_literal_ip(url: str) -> Tuple[str, Optional[str], int]:
     """
-    Validate that `url` is a public HTTP(S) URL whose literal IP or DNS-resolved IP(s)
-    are strictly public (blocking localhost, .local/.internal, metadata, loopback, private,
-    link-local, multicast, reserved, unspecified, and 100.64.0.0/10 CGNAT ranges).
+    Validate URL scheme, credentials, port, blocked hostnames, and literal IP ranges without DNS I/O.
+    Returns (cleaned_url, hostname_requiring_dns_or_None, lookup_port).
+    If the host is a valid public literal IP, hostname_requiring_dns is None.
     """
     cleaned = (url or "").strip()
     if not cleaned:
@@ -94,6 +95,8 @@ def validate_public_url(url: str) -> str:
     ):
         raise SSRFBlockedError(f"Blocked internal/local hostname: '{hostname}'.")
 
+    lookup_port = port or (443 if scheme == "https" else 80)
+
     # Literal IP check
     try:
         literal_ip = ipaddress.ip_address(hostname)
@@ -102,10 +105,22 @@ def validate_public_url(url: str) -> str:
 
     if literal_ip is not None:
         _validate_ip_is_public(literal_ip, hostname)
+        return (cleaned, None, lookup_port)
+
+    return (cleaned, hostname, lookup_port)
+
+
+def validate_public_url(url: str) -> str:
+    """
+    Validate that `url` is a public HTTP(S) URL whose literal IP or DNS-resolved IP(s)
+    are strictly public (blocking localhost, .local/.internal, metadata, loopback, private,
+    link-local, multicast, reserved, unspecified, and 100.64.0.0/10 CGNAT ranges).
+    """
+    cleaned, hostname, lookup_port = validate_url_syntax_and_literal_ip(url)
+    if hostname is None:
         return cleaned
 
     # DNS resolution check (fail closed if DNS fails or returns any non-public IP)
-    lookup_port = port or (443 if scheme == "https" else 80)
     try:
         addr_infos = socket.getaddrinfo(hostname, lookup_port, type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -144,7 +159,10 @@ class CappedRetry(Retry):
         kwargs["allowed_methods"] = filtered or SAFE_ALLOWED_METHODS
         super().__init__(*args, **kwargs)
         self.retry_after_max = min(
-            float(getattr(self, "retry_after_max", self.MAX_RETRY_AFTER_SECONDS) or self.MAX_RETRY_AFTER_SECONDS),
+            float(
+                getattr(self, "retry_after_max", self.MAX_RETRY_AFTER_SECONDS)
+                or self.MAX_RETRY_AFTER_SECONDS
+            ),
             self.MAX_RETRY_AFTER_SECONDS,
         )
 
@@ -160,13 +178,13 @@ class CappedRetry(Retry):
 
 
 def get_retry_session(
-    retries: int = 4,
-    backoff_factor: float = 1.0,
+    retries: int = 2,
+    backoff_factor: float = 0.5,
     status_forcelist: Tuple[int, ...] = RETRYABLE_STATUS_CODES,
 ) -> requests.Session:
     """
     Return a thread-local requests.Session configured with CappedRetry exponential backoff
-    for HTTP 429, 502, 503, and 504 on safe read-only methods (GET, HEAD, OPTIONS).
+    for HTTP 502, 503, and 504 on safe read-only methods (never retries 404 or 429).
     """
     cache = getattr(_THREAD_LOCAL, "sessions", None)
     if cache is None:
@@ -222,12 +240,12 @@ def safe_get(
     stream: bool = False,
     max_bytes: int = DEFAULT_MAX_BYTES,
     max_redirects: int = 5,
-    retries: int = 3,
+    retries: int = 2,
     backoff_factor: float = 0.5,
 ) -> requests.Response:
     """
     Perform an SSRF-protected GET request with manual hop-by-hop redirect validation
-    and bounded Retry-After behavior.
+    and bounded Retry-After behavior (no retries on 404 or 429).
     """
     current_url = validate_public_url(url)
     current_params = params

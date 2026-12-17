@@ -1,6 +1,12 @@
-from typing import Any, Dict, List, Literal, Optional
-from urllib.parse import urlsplit
+from typing import Any, Dict, List, Literal, Optional, Union
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .grounding import (
+    ContentGranularityLiteral,
+    GroundingTierLiteral,
+    sanitize_http_url,
+)
 
 MAX_QUERY_LEN = 2000
 MAX_REPORT_ID_LEN = 256
@@ -12,6 +18,35 @@ MAX_CONTEXT_SUMMARY_LEN = 8000
 MAX_CHAT_HISTORY_ITEMS = 20
 MAX_VERIFIED_CITATIONS = 40
 
+GroundingTier = GroundingTierLiteral
+ContentGranularity = ContentGranularityLiteral
+PillarName = Literal["academic", "historical", "scriptural", "esoteric"]
+PillarEvidenceStatus = Literal[
+    "Verified Direct Quote",
+    "Grounded Summary (Abstract/Snippet Only)",
+    "Insufficient Evidence",
+    "Not Applicable",
+]
+RetrievalStatus = Literal["Verified", "Limited Evidence", "Insufficient Evidence"]
+CoverageStatus = Literal["ok", "empty", "timeout", "error"]
+GroundingMode = Literal["none", "open_corpus", "google_search", "hybrid"]
+SourceStance = Literal["Supports", "Refutes", "Provides Context", "Debunked"]
+EntityType = Literal[
+    "General Topic",
+    "Historical Event",
+    "Historical Figure",
+    "Scientific Claim",
+    "Religious Concept",
+    "Mythological Figure",
+    "Text / Manuscript",
+    "Philosophical Concept",
+    "Mystical Figure",
+    "Occult Process / Ritual",
+    "Mystical Concept",
+    "Manuscript / Artifact",
+    "Entity / Spirit",
+]
+
 
 def _validate_optional_http_url(value: Optional[str]) -> Optional[str]:
     """Validate that a non-empty URL string is a well-formed http or https URL."""
@@ -20,55 +55,46 @@ def _validate_optional_http_url(value: Optional[str]) -> Optional[str]:
     raw = str(value).strip()
     if not raw:
         return None
-    if len(raw) > MAX_QUERY_LEN:
-        raise ValueError(f"URL exceeds maximum length of {MAX_QUERY_LEN} characters.")
-    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
-        raise ValueError("URL must not contain whitespace or control characters.")
-    parsed = urlsplit(raw)
-    if parsed.scheme.lower() not in ("http", "https"):
-        raise ValueError("URL scheme must be http or https.")
-    if not parsed.netloc or not parsed.hostname:
-        raise ValueError("URL must include a valid hostname.")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("URL must not contain embedded userinfo credentials.")
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise ValueError("URL contains an invalid port.") from exc
-    return raw
+    cleaned = sanitize_http_url(raw, max_length=MAX_QUERY_LEN)
+    if cleaned is None:
+        raise ValueError("URL must be a valid http or https URL without whitespace, control chars, or credentials.")
+    return cleaned
+
+
+# ---- Query Expansion & Retrieval Models ----
 
 
 class CrossLinguisticExpansion(BaseModel):
     academic_terminology: List[str] = Field(
         default_factory=list,
-        description="Archaeological, anthropological, geological, and scientific terminology (e.g. 'combustion plasma physics', 'pre-Islamic Arabian animism anthropology')",
+        description="Academic and disciplinary terminology relevant to the user's question",
     )
     scriptural_roots_and_concordance: List[str] = Field(
         default_factory=list,
-        description="Exact linguistic root words: Arabic triliteral roots, Hebrew Strong's Concordance numbers, Greek terms, and exact canonical citations",
+        description="Scriptural, textual, or philological terms relevant to the question",
     )
     manuscript_codices_and_artifacts: List[str] = Field(
         default_factory=list,
-        description="Specific ancient artifacts, cuneiform tablets, museum shelfmarks, or codices (e.g. 'Enuma Elish', 'Dead Sea Scrolls', 'British Museum BM 38283')",
+        description="Historical documents, manuscripts, records, or archival terms relevant to the question",
     )
     esoteric_folklore_motifs: List[str] = Field(
         default_factory=list,
-        description="Folkloric motif classifications such as Stith Thompson Motif Index codes (e.g. 'A1010 Deluge', 'F400 Spirits and Demons')",
+        description="Mythological, folkloric, or esoteric tradition terms relevant to the question",
     )
 
 
 class SubQueries(BaseModel):
     academic_literature: str = Field(
-        description="Expanded query for Academic Literature using archaeological/anthropological/scientific terminology"
+        description="Query for Academic Literature lens"
     )
     historical_manuscripts: str = Field(
-        description="Expanded query for Historical Manuscripts using specific artifact names, tablets, codices, and museum shelfmarks"
+        description="Query for Historical evidence and archival lens"
     )
     scriptural_texts: str = Field(
-        description="Expanded query for Scriptural/Classical Texts using Arabic triliteral roots, Hebrew Strong's Concordance numbers, Greek terms, and verse citations"
+        description="Query for Scriptural and classical texts lens"
     )
     esoteric_origins: str = Field(
-        description="Expanded query for Esoteric/Folklore Origins using Stith Thompson Motif Index codes and grimoire traditions"
+        description="Query for Esoteric, mythological, and folklore traditions lens"
     )
 
 
@@ -77,16 +103,16 @@ class IntentRouterResponse(BaseModel):
         description="Either 'GENERAL_SEARCH' or 'PROPHECY_EVALUATION'"
     )
     sub_queries: Optional[SubQueries] = Field(
-        None,
-        description="The 4 domain-expanded search vectors if execution_path is PROPHECY_EVALUATION",
+        default=None,
+        description="The 4 per-lens search queries for Cross-Verify evaluation",
     )
     domain_vocabulary_mapping: Optional[CrossLinguisticExpansion] = Field(
-        None,
-        description="Cross-linguistic vocabulary mapping across Academic, Scriptural, Manuscript, and Esoteric domains",
+        default=None,
+        description="Optional disciplinary vocabulary mapping across the four lenses",
     )
     general_query: Optional[str] = Field(
-        None,
-        description="The standardized query if execution_path is GENERAL_SEARCH",
+        default=None,
+        description="Standardized query for Universal Search",
     )
 
 
@@ -95,9 +121,9 @@ class RagDocument(BaseModel):
     content: str
     paragraphs: List[str] = Field(
         default_factory=list,
-        description="Ordered paragraphs of the document used for +/- 2 paragraph Context Window Inflation",
+        description="Ordered paragraphs of the document used for context window inflation",
     )
-    metadata: Dict[str, Any]
+    metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
 class InflatedContextChunk(BaseModel):
@@ -106,25 +132,26 @@ class InflatedContextChunk(BaseModel):
     pillar: str
     title: str
     url: Optional[str] = None
-    bm25_sparse_score: float = Field(description="BM25 sparse keyword/citation match score")
-    dense_vector_score: float = Field(description="Dense vector semantic similarity score")
-    hybrid_rrf_score: float = Field(
-        description="Combined Hybrid Reciprocal Rank Fusion (BM25 + Dense) score"
-    )
-    cross_encoder_score: float = Field(
-        description="Cross-Encoder logical relevance score comparing claim vs paragraph side-by-side"
-    )
+    is_full_text: bool = False
+    contentGranularity: ContentGranularity = "abstract"
+    origin: Optional[str] = None
+    sourceType: Optional[str] = None
+    bm25_sparse_score: float = Field(default=0.0, description="BM25 lexical match score")
+    dense_vector_score: float = Field(default=0.0, description="Secondary lexical/semantic similarity score")
+    hybrid_rrf_score: float = Field(default=0.0, description="Combined reciprocal rank fusion score")
+    cross_encoder_score: float = Field(default=0.0, description="Query-to-passage relevance score")
     preceding_2_paragraphs: List[str] = Field(
         default_factory=list,
-        description="2 paragraphs immediately preceding the matched paragraph",
+        description="Up to 2 paragraphs immediately preceding the matched paragraph",
     )
-    matched_paragraph: str = Field(description="The core matched paragraph")
+    matched_paragraph: str = Field(default="", description="The core matched paragraph")
     following_2_paragraphs: List[str] = Field(
         default_factory=list,
-        description="2 paragraphs immediately following the matched paragraph",
+        description="Up to 2 paragraphs immediately following the matched paragraph",
     )
     inflated_window_text: str = Field(
-        description="Full hermeneutic 5-paragraph window (preceding 2 + matched + following 2)"
+        default="",
+        description="Context window around the matched paragraph",
     )
 
 
@@ -132,7 +159,7 @@ class PipelineOptimizationStats(BaseModel):
     total_paragraphs_fetched: int
     hybrid_candidates_evaluated: int
     noise_discard_percentage: float = Field(
-        description="Percentage of irrelevant API noise discarded by Cross-Encoder (target ~85%)"
+        description="Percentage of low-relevance passages filtered out before synthesis"
     )
     discarded_chunk_count: int
     surviving_precision_chunks: int
@@ -146,6 +173,40 @@ class RagVerdict(BaseModel):
     optimization_stats: Optional[PipelineOptimizationStats] = None
 
 
+# ---- Shared Coverage & Grounding Metadata Models ----
+
+
+class CoverageEntry(BaseModel):
+    source: str
+    status: CoverageStatus
+    count: int = Field(default=0, ge=0)
+
+
+class GroundedSourceLink(BaseModel):
+    title: str
+    url: str
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        cleaned = _validate_optional_http_url(value)
+        if not cleaned:
+            raise ValueError("Grounded source URL must be a valid http/https URL.")
+        return cleaned
+
+
+class GroundingMetadata(BaseModel):
+    mode: GroundingMode = "none"
+    searchSuggestionsHtml: Optional[str] = None
+    fallbackReason: Optional[str] = None
+    groundedSummary: Optional[str] = None
+    groundedSources: List[GroundedSourceLink] = Field(default_factory=list)
+    webSearchQueries: List[str] = Field(default_factory=list)
+
+
+# ---- Follow-Up Chat Models (/api/v1/chat) ----
+
+
 class VerifiedChatCitation(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -157,6 +218,8 @@ class VerifiedChatCitation(BaseModel):
     pillar: Optional[str] = Field(default=None, max_length=120)
     tierLabel: Optional[str] = Field(default=None, max_length=120)
     stance: Optional[str] = Field(default=None, max_length=120)
+    groundingTier: Optional[GroundingTier] = None
+    contentGranularity: Optional[ContentGranularity] = None
     excerpt: Optional[str] = Field(default=None, max_length=2000)
     url: Optional[str] = Field(default=None, max_length=2000)
     sourcePlatform: Optional[str] = Field(default=None, max_length=500)
@@ -207,7 +270,7 @@ class FollowUpChatRequest(BaseModel):
     reportId: Optional[str] = Field(default=None, max_length=MAX_REPORT_ID_LEN)
     report_id: Optional[str] = Field(default=None, max_length=MAX_REPORT_ID_LEN)
     topic_or_claim: Optional[str] = Field(
-        default="General Historical Inquiry",
+        default="General Inquiry",
         max_length=MAX_QUERY_LEN,
         description="The active investigation query or topic",
     )
@@ -218,7 +281,7 @@ class FollowUpChatRequest(BaseModel):
         default=None, max_length=MAX_QUERY_LEN, description="Active investigation topic label"
     )
     category: Optional[str] = Field(
-        default="Occult History",
+        default="All Categories",
         max_length=MAX_CATEGORY_LEN,
         description="Disciplinary domain category",
     )
@@ -230,7 +293,7 @@ class FollowUpChatRequest(BaseModel):
     history: List[FollowUpChatTurn] = Field(
         default_factory=list,
         max_length=MAX_CHAT_HISTORY_ITEMS,
-        description="Previous chat messages for personalized continuity",
+        description="Previous chat messages for continuity",
     )
     messages: Optional[List[FollowUpChatTurn]] = Field(
         default=None,
@@ -283,7 +346,7 @@ class FollowUpChatLLMOutput(BaseModel):
 
 class FollowUpChatResponse(BaseModel):
     answer: str = Field(
-        description="Natural, conversational answer to the user's follow-up question based on the conversation history"
+        description="Natural, conversational answer to the user's follow-up question based on the active sources"
     )
     reply: Optional[str] = Field(default=None, description="Alias for answer")
     sources: List[ChatSourceLink] = Field(
@@ -292,60 +355,63 @@ class FollowUpChatResponse(BaseModel):
     )
 
 
-# ---- Fast Knowledge Briefing Models (/api/v1/search/briefing) ----
+# ---- Universal Search Briefing Models (/api/v1/search/briefing) ----
 
 
 class SearchBriefingRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     query: str = Field(default="", max_length=MAX_QUERY_LEN)
-    category: str = Field(default="General Inquiry", max_length=MAX_CATEGORY_LEN)
+    category: str = Field(default="All Categories", max_length=MAX_CATEGORY_LEN)
 
 
 BriefingRequest = SearchBriefingRequest
 
 
-class BriefingGoogleResult(BaseModel):
+class SearchSource(BaseModel):
     title: str
-    url: str
-    snippet: str
-    sourceName: str
-    dateOrYear: Optional[str] = None
-    type: Optional[str] = None
-
-
-class BriefingRecommendedSource(BaseModel):
-    title: str
-    author: str
-    type: Optional[str] = None
-    work: str
-    description: str
     url: Optional[str] = None
+    author: Optional[str] = None
+    year: Optional[Union[str, int]] = None
+    sourceType: str = "Paper"
+    origin: str = ""
+    contentGranularity: ContentGranularity = "abstract"
+    snippet: str = ""
+    groundingTier: Optional[GroundingTier] = None
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def validate_source_url(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_http_url(value)
 
 
 class GroundedBriefingLLMOutput(BaseModel):
     summary: str
-    keyTakeaways: List[str]
-    relatedTopics: List[str]
+    keyTakeaways: List[str] = Field(default_factory=list)
+    relatedTopics: List[str] = Field(default_factory=list)
 
 
-# ---- NLI Stance Classification Models (/api/v1/verify-myth) ----
+class UniversalSearchResponse(BaseModel):
+    reportId: str
+    query: str
+    category: str = "All Categories"
+    timestamp: str
+    retrievalStatus: RetrievalStatus
+    summary: str
+    keyTakeaways: List[str] = Field(default_factory=list)
+    sources: List[SearchSource] = Field(default_factory=list)
+    relatedTopics: List[str] = Field(default_factory=list)
+    coverage: List[CoverageEntry] = Field(default_factory=list)
+    groundingMetadata: GroundingMetadata = Field(default_factory=GroundingMetadata)
 
 
-class NLIStanceItem(BaseModel):
-    item_index: int
-    stance: Literal["SUPPORTS", "REFUTES", "NUANCED", "UNRELATED"]
-    stance_confidence: float = Field(ge=0.0, le=1.0)
-    evidence_quote: str = Field(
-        description="Verbatim substring copied directly from the source text, or empty if UNRELATED"
-    )
+class SearchBriefingEnvelope(BaseModel):
+    """Response envelope returned by POST /api/v1/search/briefing."""
+
+    searchResult: UniversalSearchResponse
 
 
-class NLIStanceBatchResponse(BaseModel):
-    classifications: List[NLIStanceItem]
-
-
-# ---- 4-Pillar Evaluation Models (/api/v1/evaluate) ----
+# ---- 4-Pillar Cross-Verify Evaluation Models (/api/v1/evaluate) ----
 
 
 class EvaluateRequest(BaseModel):
@@ -353,37 +419,44 @@ class EvaluateRequest(BaseModel):
 
     claim: Optional[str] = Field(default=None, max_length=MAX_QUERY_LEN)
     query: Optional[str] = Field(default=None, max_length=MAX_QUERY_LEN)
-    category: str = Field(default="Occult History", max_length=MAX_CATEGORY_LEN)
+    category: str = Field(default="All Categories", max_length=MAX_CATEGORY_LEN)
     run_rag: bool = True
 
 
 class DomainExpansionModel(BaseModel):
-    academicVector: str
-    scripturalVector: str
-    manuscriptVector: str
-    esotericVector: str
-    academicTerms: List[str]
-    scripturalRootsAndStrongNumbers: List[str]
-    manuscriptArtifactsAndShelfmarks: List[str]
-    esotericMotifIndexCodes: List[str]
+    academicVector: str = ""
+    scripturalVector: str = ""
+    manuscriptVector: str = ""
+    esotericVector: str = ""
+    academicTerms: List[str] = Field(default_factory=list)
+    scripturalRootsAndStrongNumbers: List[str] = Field(default_factory=list)
+    manuscriptArtifactsAndShelfmarks: List[str] = Field(default_factory=list)
+    esotericMotifIndexCodes: List[str] = Field(default_factory=list)
 
 
 class VerdictModel(BaseModel):
     epistemologicalStance: Literal[
-        "Unverifiable Metaphysical Claim",
+        "Scientifically Supported",
         "Scientifically Proven",
+        "Historically Supported",
         "Historically Debunked",
-        "Allegorical / Symbolic",
+        "Scholarly Consensus",
+        "Scholarly Debate",
         "Scripturally Supported",
+        "Allegorical / Symbolic",
         "Syncretic Origin",
         "Archaeological Ambiguity",
+        "Unverifiable Metaphysical Claim",
+        "Insufficient Evidence",
     ]
-    confidenceScore: int = Field(ge=0, le=100)
+    confidenceScore: Optional[int] = Field(default=None, ge=0, le=100)
     confidenceLabel: Literal[
         "Very High",
         "High",
         "Moderate",
+        "Low",
         "Inconclusive",
+        "Insufficient Evidence",
         "Metaphysical Boundary",
     ]
     executiveSummary: str
@@ -392,33 +465,40 @@ class VerdictModel(BaseModel):
         "Historically Testable",
         "Unverifiable Metaphysical",
         "Partially Testable Archeological",
+        "Textual / Interpretive",
     ]
-    strictHierarchyAudit: str
-    syncretismRootSummary: str
+    strictHierarchyAudit: str = ""
+    syncretismRootSummary: Optional[str] = None
 
 
 class SourceCitationModel(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     id: str
-    pillar: Literal["academic", "historical", "scriptural", "esoteric"]
-    tier: int = Field(ge=1, le=4)
-    tierLabel: str
+    pillar: PillarName
+    tier: int = Field(default=2, ge=1, le=4)
+    tierLabel: str = ""
     title: str
-    authorOrSource: str
-    yearOrEra: str
-    work: str
+    authorOrSource: str = ""
+    yearOrEra: str = ""
+    work: str = ""
     manuscriptOrCatalogId: Optional[str] = None
-    primaryExcerpt: str
-    surroundingContext: str
-    extendedContextWindow: str
+    primaryExcerpt: str = ""
+    surroundingContext: str = ""
+    extendedContextWindow: str = ""
     precedingTwoParagraphs: Optional[List[str]] = None
     followingTwoParagraphs: Optional[List[str]] = None
     bm25Score: Optional[float] = None
     denseVectorScore: Optional[float] = None
     crossEncoderScore: Optional[float] = None
     translationNotes: Optional[str] = None
-    stance: Literal["Supports", "Refutes", "Provides Context", "Debunked"]
+    stance: Optional[SourceStance] = None
+    groundingTier: GroundingTier = "Unverified Lead"
+    contentGranularity: ContentGranularity = "abstract"
     verificationStatus: Optional[
         Literal[
+            "Verified Direct Quote",
+            "Grounded Summary (Abstract/Snippet Only)",
             "Verified Retrieved",
             "Unverified (Model Memory)",
             "Unverified Lead",
@@ -446,10 +526,10 @@ class SourceCitationModel(BaseModel):
 
 class PillarEvaluationModel(BaseModel):
     stanceSummary: str
-    confidenceScore: int = Field(ge=0, le=100)
-    evidenceStatus: str
-    keyFindings: List[str]
-    sources: List[SourceCitationModel]
+    confidenceScore: Optional[int] = Field(default=None, ge=0, le=100)
+    evidenceStatus: PillarEvidenceStatus = "Insufficient Evidence"
+    keyFindings: List[str] = Field(default_factory=list)
+    sources: List[SourceCitationModel] = Field(default_factory=list)
     unverifiedLeads: List[SourceCitationModel] = Field(default_factory=list)
 
 
@@ -463,17 +543,22 @@ class FourPillarsModel(BaseModel):
 class PhysicalManuscriptLocationModel(BaseModel):
     id: str
     manuscriptName: str
-    shelfmark: str
+    shelfmark: Optional[str] = None
     institutionName: str
     city: str
     country: str
-    latitude: float = Field(ge=-90.0, le=90.0)
-    longitude: float = Field(ge=-180.0, le=180.0)
-    accessStatus: str
+    latitude: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    longitude: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    accessStatus: Optional[str] = None
     digitalScanUrl: Optional[str] = None
-    googleMapsUrl: str
-    historicalSignificance: str
-    associatedPillar: Literal["academic", "historical", "scriptural", "esoteric"]
+    googleMapsUrl: Optional[str] = None
+    historicalSignificance: str = ""
+    associatedPillar: PillarName
+
+    @field_validator("digitalScanUrl", "googleMapsUrl", mode="before")
+    @classmethod
+    def validate_location_urls(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_http_url(value)
 
 
 class RecommendedBookModel(BaseModel):
@@ -486,6 +571,11 @@ class RecommendedBookModel(BaseModel):
     archiveOrSearchUrl: Optional[str] = None
     citationStyle: Optional[str] = None
 
+    @field_validator("archiveOrSearchUrl", mode="before")
+    @classmethod
+    def validate_book_url(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_http_url(value)
+
 
 class TimelineNodeModel(BaseModel):
     yearOrEra: str
@@ -493,8 +583,8 @@ class TimelineNodeModel(BaseModel):
     title: str
     civilizationOrTradition: str
     description: str
-    keyArtifactOrManuscript: str
-    evolutionVector: str
+    keyArtifactOrManuscript: str = ""
+    evolutionVector: str = ""
 
 
 class EtymologyItemModel(BaseModel):
@@ -504,71 +594,39 @@ class EtymologyItemModel(BaseModel):
     historicalDrift: str
 
 
+class SearchOptimizationTelemetryModel(BaseModel):
+    hybridCandidatesFetched: int = 0
+    bm25SparseWeight: float = 0.0
+    denseVectorWeight: float = 0.0
+    crossEncoderModel: Optional[str] = None
+    noiseDiscardPercentage: Optional[float] = None
+    survivingPrecisionChunks: int = 0
+    contextWindowRadiusParagraphs: int = 2
+
+
 class ProphecyReportLLMOutput(BaseModel):
-    entityType: Literal[
-        "Mystical Figure",
-        "Occult Process / Ritual",
-        "Mystical Concept",
-        "Manuscript / Artifact",
-        "Entity / Spirit",
-    ]
-    quickKnowledgeSummary: str
+    entityType: Optional[EntityType] = None
+    quickKnowledgeSummary: str = ""
     domainExpansion: Optional[DomainExpansionModel] = None
     verdict: VerdictModel
     pillars: FourPillarsModel
-    physicalManuscriptLocations: List[PhysicalManuscriptLocationModel]
-    recommendedBooks: List[RecommendedBookModel]
-    timeline: List[TimelineNodeModel]
-    etymologyAndLinguisticRoots: List[EtymologyItemModel]
-    criticalCounterarguments: List[str]
-    openScholarlyQuestions: List[str]
+    physicalManuscriptLocations: List[PhysicalManuscriptLocationModel] = Field(default_factory=list)
+    recommendedBooks: List[RecommendedBookModel] = Field(default_factory=list)
+    timeline: List[TimelineNodeModel] = Field(default_factory=list)
+    etymologyAndLinguisticRoots: List[EtymologyItemModel] = Field(default_factory=list)
+    criticalCounterarguments: List[str] = Field(default_factory=list)
+    openScholarlyQuestions: List[str] = Field(default_factory=list)
 
 
-# ---- Linguistic Roots Models (/api/v1/linguistic-roots) ----
+class ProphecyReportResponse(ProphecyReportLLMOutput):
+    """Response-model-friendly representation of a completed 4-pillar evaluation report."""
 
+    model_config = ConfigDict(extra="allow")
 
-class LinguisticRootsRequest(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    query: str = Field(min_length=2, max_length=MAX_QUERY_LEN)
-    lexeme: Optional[str] = Field(default=None, max_length=MAX_LEXEME_LEN)
-    stratum: Optional[str] = Field(default=None, max_length=50)
-    category: Optional[str] = Field(default="Occult History", max_length=MAX_CATEGORY_LEN)
-
-    @field_validator("query")
-    @classmethod
-    def validate_non_blank_query(cls, value: str) -> str:
-        cleaned = (value or "").strip()
-        if len(cleaned) < 2:
-            raise ValueError("query must contain at least 2 non-whitespace characters.")
-        return cleaned
-
-
-class LinguisticRootItem(BaseModel):
-    term: str
-    stratum: str
-    period: str
-    rootEtymology: str
-    originalMeaning: str
-    modernDriftMeaning: str
-    driftDelta: str
-    scholarQuery: Optional[str] = None
-
-
-class LinguisticRootsLLMOutput(BaseModel):
-    roots: List[LinguisticRootItem]
-
-
-class LinguisticEvidenceSource(BaseModel):
-    title: str
-    url: Optional[str] = None
-    source: str
-    snippet: str = ""
-
-
-class LinguisticRootsResponse(BaseModel):
+    id: str
     query: str
-    lexeme: Optional[str] = None
-    source: str
-    roots: List[LinguisticRootItem]
-    evidenceSources: List[LinguisticEvidenceSource] = Field(default_factory=list)
+    category: str = "All Categories"
+    timestamp: str
+    coverage: List[CoverageEntry] = Field(default_factory=list)
+    groundingMetadata: Optional[GroundingMetadata] = None
+    searchOptimizationTelemetry: Optional[SearchOptimizationTelemetryModel] = None

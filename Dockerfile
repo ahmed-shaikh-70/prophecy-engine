@@ -17,6 +17,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     APP_ENV=production \
+    ENABLE_GOOGLE_SEARCH_GROUNDING=false \
     PROPHECY_DB_PATH=/app/data/prophecy_engine.db
 
 COPY fastapi_service/requirements.txt ./fastapi_service/requirements.txt

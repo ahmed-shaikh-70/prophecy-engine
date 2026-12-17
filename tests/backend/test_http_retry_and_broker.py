@@ -1,14 +1,16 @@
 import asyncio
 import io
 import socket
+import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
-import requests
 
-from fastapi_service import evidence_broker, http_retry, search_adapters
+from fastapi_service import evidence_broker, http_retry
 from fastapi_service.http_retry import (
     MAX_RETRY_AFTER_SECONDS,
+    RETRYABLE_STATUS_CODES,
     SAFE_ALLOWED_METHODS,
     CappedRetry,
     SSRFBlockedError,
@@ -16,6 +18,7 @@ from fastapi_service.http_retry import (
     safe_get,
     validate_public_url,
 )
+from fastapi_service.sources.base import validate_ia_identifier, validate_pmcid
 
 
 @pytest.mark.parametrize(
@@ -42,6 +45,8 @@ from fastapi_service.http_retry import (
 def test_ssrf_blocks_private_loopback_metadata_and_non_http_urls(blocked_url: str):
     with pytest.raises(SSRFBlockedError):
         validate_public_url(blocked_url)
+    with pytest.raises(SSRFBlockedError):
+        asyncio.run(evidence_broker.validate_public_url_async(blocked_url))
 
 
 def test_ssrf_blocks_dns_resolving_to_private_ip(monkeypatch: pytest.MonkeyPatch):
@@ -51,6 +56,8 @@ def test_ssrf_blocks_dns_resolving_to_private_ip(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(socket, "getaddrinfo", _private_dns)
     with pytest.raises(SSRFBlockedError):
         validate_public_url("https://rebind.example.org/data")
+    with pytest.raises(SSRFBlockedError):
+        asyncio.run(evidence_broker.validate_public_url_async("https://rebind.example.org/data"))
 
 
 def test_ssrf_blocks_redirect_chain_to_metadata_in_sync_and_async(
@@ -114,9 +121,12 @@ def test_ssrf_blocks_redirect_chain_to_metadata_in_sync_and_async(
     assert async_urls == ["https://public.example.org/start"]
 
 
-def test_retry_after_is_capped_and_post_delete_never_retried():
+def test_retry_after_is_capped_post_delete_never_retried_and_429_404_excluded():
     assert MAX_RETRY_AFTER_SECONDS == 5.0
     assert SAFE_ALLOWED_METHODS == frozenset(["GET", "HEAD", "OPTIONS"])
+    assert 404 not in RETRYABLE_STATUS_CODES
+    assert 429 not in RETRYABLE_STATUS_CODES
+    assert set(RETRYABLE_STATUS_CODES) == {502, 503, 504}
 
     retry = CappedRetry(allowed_methods=frozenset(["GET", "POST", "DELETE", "PUT"]))
     assert "POST" not in retry.allowed_methods
@@ -134,7 +144,172 @@ def test_retry_after_is_capped_and_post_delete_never_retried():
     assert capped_async is not None and capped_async <= 5.0
 
 
-def test_read_bounded_text_caps_streaming_payload_and_closes():
+@pytest.mark.parametrize("status_code", [404, 429])
+def test_broker_never_retries_on_404_or_429(monkeypatch: pytest.MonkeyPatch, status_code: int):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+    attempts = {"count": 0}
+
+    class _FakeStreamCtx:
+        async def __aenter__(self):
+            attempts["count"] += 1
+            return SimpleNamespace(
+                status_code=status_code,
+                headers={"retry-after": "1"},
+                request=httpx.Request("GET", "https://api.example.org/works"),
+            )
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class _FakeAsyncClient:
+        is_closed = False
+
+        def stream(self, method, url, **kwargs):
+            return _FakeStreamCtx()
+
+    monkeypatch.setattr(
+        evidence_broker,
+        "_get_loop_state",
+        lambda: evidence_broker._LoopBrokerState(client=_FakeAsyncClient()),
+    )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(
+            evidence_broker.broker_fetch_text(
+                "https://api.example.org/works",
+                retries=2,
+                backoff_factor=0.01,
+            )
+        )
+    assert attempts["count"] == 1
+
+
+def test_broker_retries_503_with_capped_retry_after_and_succeeds(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+    attempts = {"count": 0}
+    slept: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        slept.append(secs)
+
+    monkeypatch.setattr(evidence_broker.asyncio, "sleep", _fake_sleep)
+
+    class _FakeStreamCtx:
+        async def __aenter__(self):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return SimpleNamespace(
+                    status_code=503,
+                    headers={"retry-after": "86400"},
+                    request=httpx.Request("GET", "https://api.example.org/works"),
+                )
+
+            async def _aiter_bytes():
+                yield b'{"ok": true}'
+
+            return SimpleNamespace(
+                status_code=200,
+                headers={"content-type": "application/json"},
+                aiter_bytes=_aiter_bytes,
+                request=httpx.Request("GET", "https://api.example.org/works"),
+            )
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class _FakeAsyncClient:
+        is_closed = False
+
+        def stream(self, method, url, **kwargs):
+            return _FakeStreamCtx()
+
+    monkeypatch.setattr(
+        evidence_broker,
+        "_get_loop_state",
+        lambda: evidence_broker._LoopBrokerState(client=_FakeAsyncClient()),
+    )
+
+    data = asyncio.run(
+        evidence_broker.broker_fetch_json("https://api.example.org/works", retries=2)
+    )
+    assert data == {"ok": True}
+    assert attempts["count"] == 2
+    assert len(slept) == 1 and slept[0] <= MAX_RETRY_AFTER_SECONDS
+
+
+def test_arxiv_host_policy_and_pacing_enforcement(monkeypatch: pytest.MonkeyPatch):
+    policy = evidence_broker.get_host_policy("export.arxiv.org")
+    assert policy.concurrency == 1
+    assert policy.min_interval_s == 3.0
+
+    other = evidence_broker.get_host_policy("api.openalex.org")
+    assert other.concurrency == 4
+    assert other.min_interval_s == 0.0
+
+    slept: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        slept.append(secs)
+
+    monkeypatch.setattr(evidence_broker.asyncio, "sleep", _fake_sleep)
+
+    async def _run_two_paced_calls():
+        state = evidence_broker._LoopBrokerState(client=SimpleNamespace(is_closed=False))
+        await evidence_broker._enforce_host_pacing(state, "https://export.arxiv.org/api/query")
+        # Immediate second call must sleep ~3.0s
+        await evidence_broker._enforce_host_pacing(state, "https://export.arxiv.org/api/query")
+
+    asyncio.run(_run_two_paced_calls())
+    assert len(slept) == 1
+    assert 2.5 <= slept[0] <= 3.05
+
+
+def test_broker_gather_with_deadline_returns_partial_results_and_cancels_slow_tasks():
+    cancelled_flag = {"cancelled": False}
+
+    async def _fast() -> str:
+        await asyncio.sleep(0.01)
+        return "fast-ok"
+
+    async def _slow() -> str:
+        try:
+            await asyncio.sleep(5.0)
+            return "too-late"
+        except asyncio.CancelledError:
+            cancelled_flag["cancelled"] = True
+            raise
+
+    started = time.monotonic()
+    results = asyncio.run(
+        evidence_broker.broker_gather_with_deadline(
+            [_fast(), _slow()],
+            deadline_s=0.12,
+            return_exceptions=True,
+        )
+    )
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert results[0] == "fast-ok"
+    assert isinstance(results[1], TimeoutError)
+    assert cancelled_flag["cancelled"] is True
+
+
+def test_read_bounded_text_and_broker_fetch_bytes_cap_stream_size(
+    monkeypatch: pytest.MonkeyPatch,
+):
     closed = {"done": False}
     payload = b"A" * 10000 + b"B" * 10000
 
@@ -157,8 +332,6 @@ def test_read_bounded_text_caps_streaming_payload_and_closes():
     assert text == "A" * 4096
     assert closed["done"] is True
 
-
-def test_broker_fetch_bytes_caps_stream_size(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
@@ -197,7 +370,7 @@ def test_broker_fetch_bytes_caps_stream_size(monkeypatch: pytest.MonkeyPatch):
 
     status, _headers, body = asyncio.run(
         evidence_broker.broker_fetch_bytes(
-            "https://archive.org/download/sample/sample_djvu.txt",
+            "https://example.org/large-text",
             max_bytes=5000,
         )
     )
@@ -205,86 +378,13 @@ def test_broker_fetch_bytes_caps_stream_size(monkeypatch: pytest.MonkeyPatch):
     assert len(body) == 5000
 
 
-
 def test_pmcid_and_ia_identifier_regex_validation():
-    assert search_adapters.validate_pmcid("PMC123456") == "PMC123456"
-    assert search_adapters.validate_pmcid("pmc987") == "PMC987"
+    assert validate_pmcid("PMC123456") == "PMC123456"
+    assert validate_pmcid("pmc987") == "PMC987"
     for bad_pmcid in ("", "../etc/passwd", "PMC12/34", "PMC12?x=1", "PMC12#frag", "12345", "PMC"):
-        assert search_adapters.validate_pmcid(bad_pmcid) is None
+        assert validate_pmcid(bad_pmcid) is None
 
-    assert search_adapters.validate_ia_identifier("hermetica_1924.v1") == "hermetica_1924.v1"
-    assert search_adapters.validate_ia_identifier("ugarit-tablets-01") == "ugarit-tablets-01"
+    assert validate_ia_identifier("hermetica_1924.v1") == "hermetica_1924.v1"
+    assert validate_ia_identifier("ugarit-tablets-01") == "ugarit-tablets-01"
     for bad_ia in ("", ".", "..", "../secret", "book/page", "book\\page", "id?a=1", "id#top", "has space"):
-        assert search_adapters.validate_ia_identifier(bad_ia) is None
-
-
-def test_internet_archive_uses_bounded_stream_and_skips_invalid_identifiers(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    requested: list[tuple[str, dict]] = []
-
-    class _FakeJsonResp:
-        status_code = 200
-
-        def __init__(self, payload: dict):
-            self._payload = payload
-
-        def json(self):
-            return self._payload
-
-        def iter_content(self, chunk_size=16384):
-            import json
-            yield json.dumps(self._payload).encode("utf-8")
-
-        def close(self):
-            return None
-
-    class _FakeStreamTxtResp:
-        status_code = 206
-        encoding = "utf-8"
-
-        def iter_content(self, chunk_size=16384):
-            yield (
-                b"Digitized by Google\n\n"
-                b"Ancient Levantine inscriptions describe Ugarit temple rituals and storm deity liturgy in detail across bronze tablets.\n\n"
-                + b"X" * 200000
-            )
-
-        def close(self):
-            return None
-
-    def _fake_safe_get(url: str, **kwargs):
-        requested.append((url, kwargs))
-        if "advancedsearch.php" in url:
-            return _FakeJsonResp(
-                {
-                    "response": {
-                        "docs": [
-                            {
-                                "identifier": "../malicious_traversal",
-                                "title": "Evil Traversal Entry",
-                            },
-                            {
-                                "identifier": "valid_ugarit_1932",
-                                "title": "Ugarit Temple Rituals",
-                                "creator": ["C. Virolleaud"],
-                                "year": "1932",
-                                "description": "Fallback description",
-                            },
-                        ]
-                    }
-                }
-            )
-        assert url == "https://archive.org/download/valid_ugarit_1932/valid_ugarit_1932_djvu.txt"
-        assert kwargs.get("stream") is True
-        assert kwargs.get("max_bytes") == 131072
-        assert kwargs.get("headers", {}).get("Range") == "bytes=0-131072"
-        return _FakeStreamTxtResp()
-
-    monkeypatch.setattr(search_adapters, "safe_get", _fake_safe_get)
-
-    docs = search_adapters.search_internet_archive("Ugarit temple rituals")
-    assert len(docs) == 1
-    assert docs[0].metadata["identifier"] == "valid_ugarit_1932"
-    assert docs[0].metadata["is_full_text"] is True
-    assert not any("malicious_traversal" in u for u, _ in requested)
+        assert validate_ia_identifier(bad_ia) is None

@@ -1,7 +1,7 @@
+export const MIN_QUERY_LEN = 3;
 export const MAX_QUERY_LEN = 2000;
 export const MAX_REPORT_ID_LEN = 256;
 export const MAX_CATEGORY_LEN = 100;
-export const MAX_LEXEME_LEN = 200;
 export const MAX_CHAT_QUESTION_LEN = 4000;
 export const MAX_CHAT_TURN_LEN = 12000;
 export const MAX_CONTEXT_SUMMARY_LEN = 8000;

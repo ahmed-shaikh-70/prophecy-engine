@@ -1,369 +1,278 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { PreferenceWeightSliders } from '../components/PreferenceWeightSliders';
 import { RecommendedBooksPanel } from '../components/RecommendedBooksPanel';
 import { SearchOptimizationPanel } from '../components/SearchOptimizationPanel';
 import { FastSearchResultsView } from '../components/FastSearchResultsView';
-import { SearchClaimBar } from '../components/SearchClaimBar';
+import { GroundingAttributionWidget } from '../components/GroundingAttributionWidget';
+import { SearchClaimBar, CLAIM_CATEGORIES } from '../components/SearchClaimBar';
 import { SourceContextModal } from '../components/SourceContextModal';
 import { HierarchyGuideModal } from '../components/HierarchyGuideModal';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { AuthLoginModal } from '../components/AuthLoginModal';
 import { FourPillarsView } from '../components/FourPillarsView';
+import { VerdictGauge } from '../components/VerdictGauge';
+import { InteractiveTimeline } from '../components/InteractiveTimeline';
+import { EtymologyPanel } from '../components/EtymologyPanel';
+import { RigorAndCounterarguments } from '../components/RigorAndCounterarguments';
 import { CHAT_SESSIONS_STORAGE_KEY, LOCAL_STORAGE_KEY } from '../utils/storageValidation';
 import type {
-  ClaimCategory,
-  DomainWeights,
   FastSearchResponse,
   FourPillars,
   RecommendedBook,
   SourceCitation,
-  VerifyMythLiveResult,
 } from '../types/prophecy';
 
-function makePillars(scores: {
-  academic: number;
-  historical: number;
-  scriptural: number;
-  esoteric: number;
-}): FourPillars {
-  const build = (pillar: 'academic' | 'historical' | 'scriptural' | 'esoteric', score: number) => ({
-    stanceSummary: `${pillar} summary`,
-    confidenceScore: score,
-    evidenceStatus: 'Verified',
-    keyFindings: ['Finding'],
-    sources: [],
-  });
-  return {
-    academic: build('academic', scores.academic),
-    historical: build('historical', scores.historical),
-    scriptural: build('scriptural', scores.scriptural),
-    esoteric: build('esoteric', scores.esoteric),
-  };
-}
-
-describe('PreferenceWeightSliders', () => {
-  const originalFetch = globalThis.fetch;
-
-  beforeEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-  });
-
-  it('shows unmutated domain scores pre-sync, updates provenance, and preserves live NLI result when dragging sliders', async () => {
-    const user = userEvent.setup();
-    const pillars = makePillars({
-      esoteric: 40,
-      scriptural: 60,
-      historical: 80,
-      academic: 100,
-    });
-
-    const livePayload: VerifyMythLiveResult = {
-      engine: 'prophecy-engine-v2.0-nli',
-      evaluation: {
-        status: 'Verified',
-        provenance_factor: 1.0,
-        preference_match_score: 70,
-        domain_scores: {
-          occult_history: 20,
-          scriptural_concept: 60,
-          ancient_archaeology: 80,
-          scientific_myth: 100,
-        },
-      },
-      evidence: {
-        occult_history: {
-          status: 'Verified',
-          sources_found: 1,
-          top_sources: [
-            {
-              title: 'Grimoire Tradition Note',
-              url: 'https://example.org/grimoire',
-              origin: 'OpenAlex',
-              stance: 'NUANCED',
-              stance_confidence: 0.78,
-              evidence_quote: 'Medieval compendium reference.',
-              quote_verified: true,
-            },
-          ],
-        },
-        scriptural_concept: { status: 'Verified', sources_found: 0, top_sources: [] },
-        ancient_archaeology: { status: 'Verified', sources_found: 0, top_sources: [] },
-        scientific_myth: { status: 'Verified', sources_found: 0, top_sources: [] },
-      },
-    };
-
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(JSON.stringify(livePayload), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    );
-    globalThis.fetch = fetchMock;
-
-    const Harness: React.FC = () => {
-      const [weights, setWeights] = useState<DomainWeights>({
-        occult_history: 20,
-        scriptural_concept: 50,
-        ancient_archaeology: 80,
-        scientific_myth: 90,
-      });
-      return (
-        <PreferenceWeightSliders
-          activeQuery="Ugaritic storm deity tablets"
-          pillars={pillars}
-          weights={weights}
-          onChangeWeights={setWeights}
-        />
-      );
-    };
-
-    render(<Harness />);
-
-    const scoreLabels = screen.getAllByText('Dossier Evidence Score');
-    expect(scoreLabels).toHaveLength(4);
-    expect(scoreLabels[0].parentElement).toHaveTextContent('40%');
-    expect(scoreLabels[1].parentElement).toHaveTextContent('60%');
-    expect(scoreLabels[2].parentElement).toHaveTextContent('80%');
-    expect(scoreLabels[3].parentElement).toHaveTextContent('100%');
-
-    const provenanceSelect = screen.getByLabelText(/Provenance Type/i) as HTMLSelectElement;
-    expect(provenanceSelect.value).toBe('scholarly');
-    await user.selectOptions(provenanceSelect, 'primary_source');
-    expect(provenanceSelect.value).toBe('primary_source');
-
-    await user.click(screen.getByRole('button', { name: /Sync Live Scores/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Live NLI Stance Verification Across 4 Domains/i)).toBeInTheDocument();
-    });
-
-    const requestBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
-    expect(requestBody.provenance_type).toBe('primary_source');
-
-    const occultSlider = screen.getByLabelText('Occult History') as HTMLInputElement;
-    fireEvent.change(occultSlider, { target: { value: '100' } });
-
-    expect(screen.getByText(/Live NLI Stance Verification Across 4 Domains/i)).toBeInTheDocument();
-    expect(screen.getAllByText('NLI Domain Score')).toHaveLength(4);
-    expect(screen.getByText('64%')).toBeInTheDocument();
-  });
-
-  it('supports uncontrolled internal slider state cleanly without breaking when dragged', () => {
-    const pillars = makePillars({ academic: 90, historical: 70, scriptural: 50, esoteric: 30 });
-    render(<PreferenceWeightSliders activeQuery="Uncontrolled slider check" pillars={pillars} />);
-
-    const occultSlider = screen.getByLabelText('Occult History') as HTMLInputElement;
-    const sciSlider = screen.getByLabelText('Scientific Myth') as HTMLInputElement;
-    fireEvent.change(occultSlider, { target: { value: '95' } });
-    fireEvent.change(sciSlider, { target: { value: '15' } });
-
-    expect(occultSlider.value).toBe('95');
-    expect(sciSlider.value).toBe('15');
-  });
-
-  it('surfaces FastAPI 429 error key when detail is absent', async () => {
-    const user = userEvent.setup();
-    const pillars = makePillars({ academic: 70, historical: 70, scriptural: 70, esoteric: 70 });
-
-    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(JSON.stringify({ error: 'Rate limit exceeded: 10 per 1 minute' }), {
-        status: 429,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    );
-
-    render(
-      <PreferenceWeightSliders
-        activeQuery="Test rate limit claim"
-        pillars={pillars}
-        weights={{
-          occult_history: 50,
-          scriptural_concept: 50,
-          ancient_archaeology: 50,
-          scientific_myth: 50,
+describe('VerdictGauge', () => {
+  it('renders null confidenceScore cleanly without null%, uses Low/Moderate/High axis labels, and leaves executiveSummary unquoted', () => {
+    const { container } = render(
+      <VerdictGauge
+        verdict={{
+          epistemologicalStance: 'Insufficient Evidence',
+          confidenceScore: null,
+          confidenceLabel: 'Insufficient Evidence',
+          executiveSummary: 'No relevant archival records were retrieved for this query.',
+          falsifiabilityStatus: 'Historically Testable',
         }}
-        onChangeWeights={vi.fn()}
       />
     );
 
-    await user.click(screen.getByRole('button', { name: /Sync Live Scores/i }));
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Rate limit exceeded: 10 per 1 minute');
+    expect(container.textContent).not.toContain('null%');
+    expect(screen.getByText('Low')).toBeInTheDocument();
+    expect(screen.getByText('Moderate')).toBeInTheDocument();
+    expect(screen.getByText('High')).toBeInTheDocument();
+    expect(
+      screen.getByText('No relevant archival records were retrieved for this query.')
+    ).toBeInTheDocument();
+    expect(container.querySelector('blockquote')).toBeNull();
+    expect(
+      screen.getByText(/No numeric score: retrieved evidence is insufficient to rate confidence/i)
+    ).toBeInTheDocument();
   });
 });
 
 describe('FourPillarsView', () => {
-  it('separates verified sources from unverifiedLeads without labeling unverified leads as verified', () => {
-    const verifiedSource: SourceCitation = {
+  it('renders at-a-glance 4-pillar strip, quotes ONLY Verified Direct Quote, annotates Preliminary on abstract-only pillars, handles null scores, and quarantines Unverified Leads in a collapsed drawer', async () => {
+    const user = userEvent.setup();
+
+    const verifiedQuoteSource: SourceCitation = {
       id: 'src-ver',
       pillar: 'academic',
       tier: 1,
-      tierLabel: 'Tier 1: Peer-Reviewed',
-      title: 'Verified Epigraphic Paper',
+      tierLabel: 'Primary / Peer-reviewed',
+      title: 'Verified Full-Text Study',
       authorOrSource: 'M. Smith',
       yearOrEra: '2018',
       work: 'JNES',
-      primaryExcerpt: 'Stratigraphic confirmation.',
+      primaryExcerpt: 'Verbatim radiocarbon calibration confirms Bronze Age stratigraphy.',
       surroundingContext: 'Full paragraph context.',
       stance: 'Supports',
       onlineSourceUrl: 'https://openalex.org/W1',
-      verificationStatus: 'Verified Retrieved',
+      groundingTier: 'Verified Direct Quote',
+      contentGranularity: 'full_text',
       quoteVerified: true,
     };
+
+    const abstractSummarySource: SourceCitation = {
+      id: 'src-abs',
+      pillar: 'historical',
+      tier: 2,
+      tierLabel: 'Classical / Secondary',
+      title: 'Abstract-Only Historical Survey',
+      authorOrSource: 'R. Historian',
+      yearOrEra: '2021',
+      work: 'Historical Review',
+      primaryExcerpt: 'Abstract summarizes archival references without full-text verification.',
+      surroundingContext: 'Abstract text.',
+      stance: 'Provides Context',
+      onlineSourceUrl: 'https://doi.org/10.1000/hist',
+      groundingTier: 'Grounded Summary (Abstract/Snippet Only)',
+      contentGranularity: 'abstract',
+      quoteVerified: false,
+    };
+
     const unverifiedLead: SourceCitation = {
       id: 'src-unv',
       pillar: 'academic',
-      tier: 2,
-      tierLabel: 'Tier 2: Secondary',
+      tier: 3,
+      tierLabel: 'Historiography',
       title: 'Unverified Model Lead',
       authorOrSource: 'Unknown',
       yearOrEra: 'N/A',
       work: 'Model Memory',
-      primaryExcerpt: 'Unverified assertion.',
-      surroundingContext: 'Context.',
-      stance: 'Provides Context',
-      verificationStatus: 'Unverified Lead',
+      primaryExcerpt: 'Unretrieved lead pointer.',
+      surroundingContext: '',
+      stance: null,
+      groundingTier: 'Unverified Lead',
       quoteVerified: false,
+      onlineSourceUrl: null,
     };
 
     const pillars: FourPillars = {
       academic: {
-        stanceSummary: 'Academic summary',
+        stanceSummary: 'Academic full-text consensus.',
         confidenceScore: 85,
-        evidenceStatus: 'Verified',
+        evidenceStatus: 'Verified Direct Quote',
         keyFindings: ['Verified finding'],
-        sources: [verifiedSource],
+        sources: [verifiedQuoteSource],
         unverifiedLeads: [unverifiedLead],
       },
-      historical: { stanceSummary: 'H', confidenceScore: 50, evidenceStatus: 'N/A', keyFindings: [], sources: [] },
-      scriptural: { stanceSummary: 'S', confidenceScore: 50, evidenceStatus: 'N/A', keyFindings: [], sources: [] },
-      esoteric: { stanceSummary: 'E', confidenceScore: 50, evidenceStatus: 'N/A', keyFindings: [], sources: [] },
+      historical: {
+        stanceSummary: 'Preliminary historical summary from abstracts.',
+        confidenceScore: 60,
+        evidenceStatus: 'Grounded Summary (Abstract/Snippet Only)',
+        keyFindings: ['Abstract finding'],
+        sources: [abstractSummarySource],
+      },
+      scriptural: {
+        stanceSummary: 'No scriptural sources retrieved.',
+        confidenceScore: null,
+        evidenceStatus: 'Insufficient Evidence',
+        keyFindings: [],
+        sources: [],
+      },
+      esoteric: {
+        stanceSummary: 'Not applicable.',
+        confidenceScore: null,
+        evidenceStatus: 'Not Applicable',
+        keyFindings: [],
+        sources: [],
+      },
     };
 
-    render(<FourPillarsView pillars={pillars} onSelectSource={vi.fn()} />);
+    const { container } = render(<FourPillarsView pillars={pillars} onSelectSource={vi.fn()} />);
 
-    expect(screen.getByText('Verified Epigraphic Paper')).toBeInTheDocument();
-    expect(screen.getByText('Verified Retrieved')).toBeInTheDocument();
-    expect(screen.getByText(/Unverified Leads \/ Outside Retrieved Corpus/i)).toBeInTheDocument();
+    // At-a-glance 4-pillar overview strip shows all four lenses without clicking tabs
+    const overview = screen.getByLabelText('At-a-glance 4-pillar grounding overview');
+    expect(within(overview).getByText('Academic')).toBeInTheDocument();
+    expect(within(overview).getByText('Historical')).toBeInTheDocument();
+    expect(within(overview).getByText('Scriptural')).toBeInTheDocument();
+    expect(within(overview).getByText('Esoteric / Folklore')).toBeInTheDocument();
+    expect(within(overview).getByText('Preliminary')).toBeInTheDocument();
+    expect(within(overview).getByText('Unscored')).toBeInTheDocument();
+    expect(within(overview).getByText('N/A')).toBeInTheDocument();
+
+    // Academic tab (active by default): Verified Direct Quote renders inside <blockquote> with quotes
+    expect(screen.getByText('Verified Full-Text Study')).toBeInTheDocument();
+    expect(screen.getByText('Primary / Peer-reviewed')).toBeInTheDocument();
+    const blockquotes = container.querySelectorAll('blockquote');
+    expect(blockquotes).toHaveLength(1);
+    expect(blockquotes[0].textContent).toContain(
+      '"Verbatim radiocarbon calibration confirms Bronze Age stratigraphy."'
+    );
+
+    // Quarantined Unverified Lead is collapsed by default
+    expect(screen.queryByText('Unverified Model Lead')).toBeNull();
+    const drawerBtn = screen.getByRole('button', {
+      name: /Leads to check manually \(not retrieved\) \(1\)/i,
+    });
+    expect(drawerBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(drawerBtn);
+    expect(drawerBtn).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByText('Unverified Model Lead')).toBeInTheDocument();
+
+    // Switch to Historical tab: Grounded Summary renders WITHOUT <blockquote> or quotation marks
+    await user.click(screen.getByRole('tab', { name: /Historical/i }));
+    expect(screen.getByText('Abstract-Only Historical Survey')).toBeInTheDocument();
+    expect(screen.getByText('Summary from retrieved abstract/snippet')).toBeInTheDocument();
+    expect(screen.getAllByText('Preliminary').length).toBeGreaterThanOrEqual(2);
+    expect(container.querySelectorAll('blockquote')).toHaveLength(0);
+    expect(screen.getByRole('link', { name: /Open Source/i })).toHaveAttribute(
+      'href',
+      'https://doi.org/10.1000/hist'
+    );
+
+    // Switch to Scriptural tab: null confidenceScore shows Insufficient Evidence (never null%)
+    await user.click(screen.getByRole('tab', { name: /Scriptural/i }));
+    expect(container.textContent).not.toContain('null%');
+    expect(
+      screen.getByText(/Insufficient evidence: no relevant sources were retrieved for this lens/i)
+    ).toBeInTheDocument();
   });
 });
 
-describe('RecommendedBooksPanel', () => {
-  it('renders books with variant era labels without dropping items and sanitizes URLs', () => {
-    const books: RecommendedBook[] = [
-      {
-        title: 'Classical Commentary Book',
-        author: 'Al-Tabari',
-        era: 'Early Classical Scholar',
-        centuryOrYear: '915 CE',
-        keyWork: 'Tarikh al-Tabari',
-        relevanceExplanation: 'Classical historiographical compilation.',
-        archiveOrSearchUrl: 'https://archive.org/details/tabari',
-      },
-      {
-        title: 'Modern Monograph',
-        author: 'Mark S. Smith',
-        era: 'Modern Academic Scholar',
-        centuryOrYear: '2002',
-        keyWork: 'Early History of God',
-        relevanceExplanation: 'Modern Ugaritic analysis.',
-        archiveOrSearchUrl: 'https://scholar.google.com/scholar?q=ugarit',
-      },
-      {
-        title: 'Medieval Corpus Variant',
-        author: 'Ibn Khaldun',
-        era: 'Medieval North African Historian',
-        centuryOrYear: '1377 CE',
-        keyWork: 'Muqaddimah',
-        relevanceExplanation: 'Historical sociology perspective.',
-      },
-      {
-        title: 'Interdisciplinary Survey',
-        author: 'E. Researcher',
-        era: '21st-Century Epigrapher',
-        centuryOrYear: '2021',
-        keyWork: 'Corpus Inscriptionum',
-        relevanceExplanation: 'Cross-regional epigraphic evidence.',
-        archiveOrSearchUrl: 'javascript:alert(1)',
-      },
-    ];
+describe('GroundingAttributionWidget', () => {
+  it('renders unmodified Google search suggestions strictly inside a sandboxed iframe only when mode is google_search', () => {
+    const { container: hidden } = render(
+      <GroundingAttributionWidget
+        groundingMetadata={{
+          mode: 'open_corpus',
+          searchSuggestionsHtml: '<div>Should not render</div>',
+        }}
+      />
+    );
+    expect(hidden.firstChild).toBeNull();
 
-    const { container } = render(<RecommendedBooksPanel books={books} />);
-    expect(screen.getByText('4 Curated References')).toBeInTheDocument();
-    expect(screen.getByText('Classical Commentary Book')).toBeInTheDocument();
-    expect(screen.getByText('Modern Monograph')).toBeInTheDocument();
-    expect(screen.getByText('Medieval Corpus Variant')).toBeInTheDocument();
-    expect(screen.getByText('Additional Scholarly References')).toBeInTheDocument();
-    expect(screen.getByText('Interdisciplinary Survey')).toBeInTheDocument();
-    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
-  });
-});
-
-describe('SearchOptimizationPanel', () => {
-  it('shows honest empty state with zero fabricated Jinn/Baal tags when domainExpansion is missing', () => {
+    const rawSuggestions = '<div class="chip"><a href="https://google.com/search?q=crispr">CRISPR</a></div>';
     const { container } = render(
-      <SearchOptimizationPanel
-        query="Voynich Manuscript vellum dating"
-        domainExpansion={undefined}
-        telemetry={{
-          isCuratedArchive: false,
-          hybridCandidatesFetched: 12,
-          bm25SparseWeight: 0.45,
-          denseVectorWeight: 0.55,
-          crossEncoderModel: 'NumPy TF-IDF + BM25 Hybrid',
-          noiseDiscardPercentage: 75,
-          survivingPrecisionChunks: 3,
-          contextWindowRadiusParagraphs: 2,
+      <GroundingAttributionWidget
+        groundingMetadata={{
+          mode: 'google_search',
+          groundedSummary: 'Web grounding summary.',
+          groundedSources: [
+            { title: 'Safe Grounded Link', url: 'https://nature.com/crispr' },
+            { title: 'Evil Link', url: 'javascript:alert(1)' },
+          ],
+          searchSuggestionsHtml: rawSuggestions,
         }}
       />
     );
 
-    expect(
-      screen.getByText('No cross-linguistic query expansion telemetry was recorded for this dossier.')
-    ).toBeInTheDocument();
-    const text = (container.textContent || '').toLowerCase();
-    expect(text).not.toContain('jinn');
-    expect(text).not.toContain('baal');
-    expect(text).not.toContain('enuma elish');
-    expect(text).not.toContain('bm 38283');
+    const iframe = container.querySelector('iframe') as HTMLIFrameElement;
+    expect(iframe).not.toBeNull();
+    expect(iframe.getAttribute('sandbox')).toBe('allow-popups allow-popups-to-escape-sandbox');
+    expect(iframe.getAttribute('sandbox')).not.toContain('allow-scripts');
+    expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin');
+    expect(iframe.getAttribute('srcdoc')).toContain(rawSuggestions);
+    expect(screen.getByRole('link', { name: /Safe Grounded Link/i })).toHaveAttribute(
+      'href',
+      'https://nature.com/crispr'
+    );
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
   });
 });
 
 describe('FastSearchResultsView', () => {
-  it('renders clickable relatedTopics and strips unsafe URLs', async () => {
+  it('renders SafeMarkdown summary with clickable [n] citation chips, coverage strip, expandable snippets, sanitized URLs, and honest caveats', async () => {
     const user = userEvent.setup();
     const onSelectRelatedTopic = vi.fn();
     const onTriggerCrossVerify = vi.fn();
+    const longSnippet = 'A'.repeat(300) + ' full trailing scholarly sentence.';
 
     const searchResult: FastSearchResponse = {
+      reportId: 'briefing-emerald-1',
       query: 'Emerald Tablet origins',
-      category: 'Occult History',
-      timestamp: '2026-12-16T00:00:00Z',
-      retrievalStatus: 'Verified',
-      summary: 'Brief summary of Arabic Hermetica.',
-      keyTakeaways: ['Earliest extant witness in Kitab Sirr al-Khaliqa'],
-      googleResults: [
+      category: 'History',
+      timestamp: '2026-12-17T00:00:00Z',
+      retrievalStatus: 'Limited Evidence',
+      summary: '## Overview\n\nThe earliest extant Arabic witness is *Kitab Sirr al-Khaliqa* [1].',
+      keyTakeaways: ['Earliest witness dates to 8th–9th century Arabic Hermetica [1].'],
+      sources: [
         {
           title: 'Safe Archive Entry',
           url: 'https://archive.org/details/hermetica',
-          snippet: 'Archival digest.',
-          sourceName: 'Internet Archive',
+          author: 'J. Ruska',
+          year: '1926',
+          sourceType: 'Archive',
+          origin: 'Internet Archive',
+          contentGranularity: 'abstract',
+          snippet: longSnippet,
         },
         {
           title: 'Unsafe Entry',
           url: 'javascript:alert(1)',
+          sourceType: 'Web',
+          origin: 'Untrusted',
+          contentGranularity: 'snippet',
           snippet: 'Should not become an anchor.',
-          sourceName: 'Untrusted',
         },
       ],
-      recommendedSources: [],
+      coverage: [
+        { source: 'Wikipedia', status: 'ok', count: 1 },
+        { source: 'OpenAlex', status: 'empty', count: 0 },
+        { source: 'arXiv', status: 'timeout', count: 0 },
+      ],
       relatedTopics: ['Kitab Sirr al-Khaliqa', 'Tabula Smaragdina'],
     };
 
@@ -376,6 +285,33 @@ describe('FastSearchResultsView', () => {
       />
     );
 
+    // SafeMarkdown heading + clickable [1] citation chip bound to #source-1
+    expect(screen.getByRole('heading', { level: 2, name: 'Overview' })).toBeInTheDocument();
+    const chips = screen.getAllByRole('link', { name: 'Jump to source 1' });
+    expect(chips[0]).toHaveAttribute('href', '#source-1');
+    expect(document.getElementById('source-1')).not.toBeNull();
+
+    // Coverage strip shows each checked source and its status
+    const coverageRegion = screen.getByLabelText('Source retrieval coverage');
+    expect(within(coverageRegion).getByText('Wikipedia')).toBeInTheDocument();
+    expect(within(coverageRegion).getByText(/1 hit/i)).toBeInTheDocument();
+    expect(within(coverageRegion).getByText('OpenAlex')).toBeInTheDocument();
+    expect(within(coverageRegion).getByText(/0 matches/i)).toBeInTheDocument();
+    expect(within(coverageRegion).getByText('arXiv')).toBeInTheDocument();
+    expect(within(coverageRegion).getByText(/timed out/i)).toBeInTheDocument();
+
+    // Honest Limited Evidence status badge + abstracts-only caveat rendered
+    expect(screen.getByText('Limited Evidence')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      /Only abstracts, snippets or metadata were retrieved/i
+    );
+
+    // Expandable long snippet works (no line-clamp dead end)
+    expect(screen.queryByText(/full trailing scholarly sentence/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: /Show full excerpt/i }));
+    expect(screen.getByText(/full trailing scholarly sentence/)).toBeInTheDocument();
+
+    // Unsafe URLs stripped; safe URL rendered as Open Source
     expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
     expect(screen.getByRole('link', { name: /Safe Archive Entry/i })).toHaveAttribute(
       'href',
@@ -389,17 +325,7 @@ describe('FastSearchResultsView', () => {
 });
 
 describe('SearchClaimBar', () => {
-  const allSevenCategories: ClaimCategory[] = [
-    'All Categories',
-    'Occult History',
-    'Scriptural Concept',
-    'Ancient Archaeology',
-    'Scientific Myth',
-    'Metaphysical Claim',
-    'Comparative Religion',
-  ];
-
-  it('enforces >= 3 chars for Cross-Verify, renders all 7 categories, and supports combobox keyboard nav', async () => {
+  it('renders broadened categories, visible Search/Cross-Verify helper copy, single min-length rule, and autocomplete filling input only', async () => {
     const user = userEvent.setup();
     const onSearch = vi.fn();
     const onCrossVerify = vi.fn();
@@ -411,27 +337,34 @@ describe('SearchClaimBar', () => {
         onCrossVerify={onCrossVerify}
         isLoadingSearch={false}
         isLoadingVerify={false}
-        selectedCategory="Occult History"
+        selectedCategory="All Categories"
         onSelectCategory={onSelectCategory}
       />
     );
 
-    for (const cat of allSevenCategories) {
+    for (const cat of CLAIM_CATEGORIES) {
       expect(screen.getByRole('button', { name: cat })).toBeInTheDocument();
     }
+
+    // Visible inline helper copy for both modes
+    expect(screen.getByText(/Any question · cited briefing \(≥2 sources\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Disputed claims · 4-lens source audit/i)).toBeInTheDocument();
 
     const combobox = screen.getByRole('combobox');
     const searchBtn = screen.getByRole('button', { name: /^Search$/i });
     const crossVerifyBtn = screen.getByRole('button', { name: /Cross-Verify/i });
 
-    await user.type(combobox, 'ba');
-    expect(searchBtn).toBeEnabled();
+    // Single 3-char min-length guidance for both Search and Cross-Verify
+    await user.type(combobox, 'cr');
+    expect(searchBtn).toBeDisabled();
     expect(crossVerifyBtn).toBeDisabled();
-    expect(screen.getByText(/Cross-Verify requires at least 3 characters/i)).toBeInTheDocument();
+    expect(screen.getByText(/Enter at least 3 characters\./i)).toBeInTheDocument();
 
-    await user.type(combobox, 'al');
+    await user.type(combobox, 'ispr');
+    expect(searchBtn).toBeEnabled();
     expect(crossVerifyBtn).toBeEnabled();
 
+    // Selecting an autocomplete option via ArrowDown + Enter fills input without auto-submitting
     const listbox = screen.getByRole('listbox');
     const options = within(listbox).getAllByRole('option');
     expect(options.length).toBeGreaterThan(0);
@@ -441,13 +374,84 @@ describe('SearchClaimBar', () => {
     expect(combobox).toHaveAttribute('aria-activedescendant', options[0].id);
 
     await user.keyboard('{Enter}');
-    expect(onSearch).toHaveBeenCalledTimes(1);
-
-    combobox.blur();
-    await user.click(combobox);
-    expect(screen.getByRole('listbox')).toBeInTheDocument();
-    await user.keyboard('{Escape}');
+    expect(onSearch).not.toHaveBeenCalled();
     expect(screen.queryByRole('listbox')).toBeNull();
+    expect((combobox as HTMLTextAreaElement).value.length).toBeGreaterThan(6);
+
+    // Pressing Enter again with no dropdown triggers Search
+    await user.keyboard('{Enter}');
+    expect(onSearch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SearchOptimizationPanel & optional panels', () => {
+  it('collapses under Retrieval details by default and shows honest empty state when expanded', async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <SearchOptimizationPanel
+        query="Voynich Manuscript vellum dating"
+        coverage={[{ source: 'OpenAlex', status: 'ok', count: 2 }]}
+        domainExpansion={undefined}
+        telemetry={{
+          hybridCandidatesFetched: 12,
+          bm25SparseWeight: 0.45,
+          denseVectorWeight: 0.55,
+          crossEncoderModel: 'Hybrid Lexical Ranker (BM25 + TF-IDF Cosine)',
+          noiseDiscardPercentage: 75,
+          survivingPrecisionChunks: 3,
+          contextWindowRadiusParagraphs: 2,
+        }}
+      />
+    );
+
+    const toggle = screen.getByRole('button', { name: /Retrieval details/i });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText(/Candidates retrieved: 12/i)).toBeInTheDocument();
+
+    const text = (container.textContent || '').toLowerCase();
+    expect(text).not.toContain('jinn');
+    expect(text).not.toContain('baal');
+  });
+
+  it('optional supporting panels return null on empty arrays and RecommendedBooksPanel sanitizes URLs', () => {
+    expect(render(<InteractiveTimeline timeline={[]} />).container.firstChild).toBeNull();
+    expect(render(<EtymologyPanel etymology={[]} />).container.firstChild).toBeNull();
+    expect(render(<RecommendedBooksPanel books={[]} />).container.firstChild).toBeNull();
+    expect(
+      render(
+        <RigorAndCounterarguments criticalCounterarguments={[]} openScholarlyQuestions={[]} />
+      ).container.firstChild
+    ).toBeNull();
+
+    const books: RecommendedBook[] = [
+      {
+        title: 'Modern Monograph',
+        author: 'Mark S. Smith',
+        era: 'Modern Academic Scholar',
+        centuryOrYear: '2002',
+        keyWork: 'Eerdmans',
+        relevanceExplanation: 'Peer-reviewed study.',
+        archiveOrSearchUrl: 'https://openalex.org/W42',
+      },
+      {
+        title: 'Unsafe Reference',
+        author: 'Unknown',
+        era: 'Interdisciplinary',
+        centuryOrYear: '2021',
+        keyWork: 'Corpus',
+        relevanceExplanation: 'Context.',
+        archiveOrSearchUrl: 'javascript:alert(1)',
+      },
+    ];
+    const { container } = render(<RecommendedBooksPanel books={books} />);
+    expect(screen.getByText('2 References')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Open Source/i })).toHaveAttribute(
+      'href',
+      'https://openalex.org/W42'
+    );
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
   });
 });
 
@@ -457,14 +461,16 @@ describe('SourceContextModal, HierarchyGuideModal & AuthLoginModal', () => {
     id: 'src-1',
     pillar: 'historical',
     tier: 1,
-    tierLabel: 'Tier 1: Primary Manuscript',
-    title: 'Ugaritic Baal Tablet KTU 1.3',
-    authorOrSource: 'Ancient Ugaritic Scribe',
-    yearOrEra: '1300 BCE',
-    work: 'Baal Cycle',
-    primaryExcerpt: 'Cloud-rider Baal confronts Yam.',
-    surroundingContext: 'Ras Shamra clay tablet stratigraphy.',
+    tierLabel: 'Primary / Peer-reviewed',
+    title: 'Qumran Cave 4 Fragment',
+    authorOrSource: 'Dead Sea Scrolls Project',
+    yearOrEra: '100 BCE',
+    work: '4Q175',
+    primaryExcerpt: 'Manuscript fragment summary from abstract.',
+    surroundingContext: 'Retrieved bibliographic record.',
     stance: 'Provides Context',
+    groundingTier: 'Grounded Summary (Abstract/Snippet Only)',
+    contentGranularity: 'abstract',
     onlineSourceUrl: 'javascript:alert(1)',
   };
 
@@ -472,7 +478,7 @@ describe('SourceContextModal, HierarchyGuideModal & AuthLoginModal', () => {
     globalThis.fetch = originalFetch;
   });
 
-  it('SourceContextModal dismisses via close button, Escape, and backdrop click and sanitizes URLs', async () => {
+  it('SourceContextModal renders unquoted summary for abstract-only sources, sanitizes URLs, and dismisses via close/Escape/backdrop', async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
 
@@ -482,6 +488,8 @@ describe('SourceContextModal, HierarchyGuideModal & AuthLoginModal', () => {
 
     const dialog = container.querySelector('dialog') as HTMLDialogElement;
     expect(dialog).toHaveAttribute('open');
+    expect(container.querySelector('blockquote')).toBeNull();
+    expect(screen.getByText('Summary from retrieved abstract/snippet')).toBeInTheDocument();
     expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
 
     await user.click(screen.getByRole('button', { name: 'Close modal' }));
@@ -516,6 +524,7 @@ describe('SourceContextModal, HierarchyGuideModal & AuthLoginModal', () => {
     const { container } = render(<HierarchyGuideModal isOpen={true} onClose={onClose} />);
     const dialog = container.querySelector('dialog') as HTMLDialogElement;
     expect(dialog).toHaveAttribute('open');
+    expect(screen.getByText(/Verified Direct Quote/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Close modal' }));
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -523,23 +532,6 @@ describe('SourceContextModal, HierarchyGuideModal & AuthLoginModal', () => {
 
     fireEvent.keyDown(dialog, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(2);
-    await Promise.resolve();
-
-    vi.spyOn(dialog, 'getBoundingClientRect').mockReturnValue({
-      left: 100,
-      top: 100,
-      right: 500,
-      bottom: 500,
-      width: 400,
-      height: 400,
-      x: 100,
-      y: 100,
-      toJSON: () => ({}),
-    });
-    fireEvent.pointerDown(dialog, { clientX: 10, clientY: 10 });
-    fireEvent.mouseDown(dialog, { clientX: 10, clientY: 10 });
-    fireEvent.click(dialog, { clientX: 10, clientY: 10 });
-    expect(onClose).toHaveBeenCalledTimes(3);
   });
 
   it('AuthLoginModal authenticates via POST /api/v1/auth/login and surfaces 401 errors', async () => {
@@ -637,18 +629,11 @@ describe('ErrorBoundary', () => {
     );
 
     expect(screen.getByRole('alert')).toHaveTextContent('Panel Render Interrupted');
-    expect(screen.getByText('Synthetic component crash')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Reload App/i })).toBeInTheDocument();
-
-    const resetBtn = screen.getByRole('button', {
-      name: /Reset Workspace Data & Reload/i,
-    });
-    await user.click(resetBtn);
+    await user.click(screen.getByRole('button', { name: /Reset Workspace Data & Reload/i }));
     expect(localStorage.getItem(LOCAL_STORAGE_KEY)).toBeNull();
     expect(localStorage.getItem(CHAT_SESSIONS_STORAGE_KEY)).toBeNull();
     expect(reloadMock).toHaveBeenCalledTimes(1);
 
-    // Try Again recovery
     shouldThrow = false;
     await user.click(screen.getByRole('button', { name: /Try Again/i }));
     expect(screen.getByText('Recovered Panel Content')).toBeInTheDocument();

@@ -1,183 +1,297 @@
-import React from 'react';
+import React, { useId, useState } from 'react';
 import {
-  Cpu,
+  ChevronDown,
+  ChevronRight,
+  Database,
   Filter,
-  GitMerge,
-  Maximize2,
-  BookOpen,
-  Scroll,
-  Sparkles,
-  Microscope,
-  Archive,
+  ShieldCheck,
 } from 'lucide-react';
-import { DomainQueryExpansion, SearchOptimizationTelemetry } from '../types/prophecy';
+import type {
+  CoverageEntry,
+  DomainQueryExpansion,
+  FourPillars,
+  SearchOptimizationTelemetry,
+} from '../types/prophecy';
+import {
+  GROUNDING_LEAD,
+  GROUNDING_SUMMARY,
+  GROUNDING_VERIFIED,
+  coverageStatusLabel,
+  resolveGroundingTier,
+} from '../utils/groundingDisplay';
 
-interface SearchOptimizationPanelProps {
+export interface SearchOptimizationPanelProps {
   query?: string;
-  domainExpansion?: DomainQueryExpansion;
-  telemetry?: SearchOptimizationTelemetry;
+  coverage?: CoverageEntry[] | null;
+  pillars?: FourPillars;
+  domainExpansion?: DomainQueryExpansion | null;
+  telemetry?: SearchOptimizationTelemetry | null;
 }
 
-export const SearchOptimizationPanel: React.FC<SearchOptimizationPanelProps> = ({
+function summarizeGrounding(pillars?: FourPillars): {
+  verified: number;
+  summary: number;
+  leads: number;
+} | null {
+  if (!pillars) return null;
+  let verified = 0;
+  let summary = 0;
+  let leads = 0;
+  const list = [pillars.academic, pillars.historical, pillars.scriptural, pillars.esoteric];
+  for (const pillar of list) {
+    if (!pillar) continue;
+    for (const src of pillar.sources || []) {
+      const tier = resolveGroundingTier(src);
+      if (tier === GROUNDING_VERIFIED) verified += 1;
+      else if (tier === GROUNDING_SUMMARY) summary += 1;
+      else leads += 1;
+    }
+    leads += (pillar.unverifiedLeads || []).length;
+  }
+  return { verified, summary, leads };
+}
+
+function coverageToneClass(tone: 'ok' | 'empty' | 'bad'): string {
+  switch (tone) {
+    case 'ok':
+      return 'text-emerald-300 bg-emerald-950/50 border-emerald-800/60';
+    case 'empty':
+      return 'text-stone-400 bg-stone-950/80 border-stone-800';
+    default:
+      return 'text-amber-300 bg-amber-950/50 border-amber-800/60';
+  }
+}
+
+/**
+ * Compact coverage & grounding strip collapsed under "Retrieval details".
+ * Exported as both `RetrievalDetailsPanel` and `SearchOptimizationPanel` for compatibility.
+ */
+export const RetrievalDetailsPanel: React.FC<SearchOptimizationPanelProps> = ({
+  coverage,
+  pillars,
   domainExpansion,
   telemetry,
 }) => {
-  const stats: SearchOptimizationTelemetry = telemetry || {
-    isCuratedArchive: false,
-    hybridCandidatesFetched: 0,
-    bm25SparseWeight: 0.45,
-    denseVectorWeight: 0.55,
-    crossEncoderModel: null,
-    noiseDiscardPercentage: null,
-    survivingPrecisionChunks: 0,
-    contextWindowRadiusParagraphs: 0,
-  };
+  const [isExpanded, setIsExpanded] = useState(false);
+  const detailsId = useId();
+
+  const coverageList = Array.isArray(coverage) ? coverage : [];
+  const groundingCounts = summarizeGrounding(pillars);
+  const hasTelemetry = Boolean(telemetry && telemetry.hybridCandidatesFetched > 0);
+  const hasExpansion = Boolean(
+    domainExpansion &&
+      (domainExpansion.academicVector ||
+        domainExpansion.manuscriptVector ||
+        domainExpansion.scripturalVector ||
+        domainExpansion.esotericVector ||
+        (domainExpansion.academicTerms?.length ?? 0) > 0 ||
+        (domainExpansion.manuscriptArtifactsAndShelfmarks?.length ?? 0) > 0 ||
+        (domainExpansion.scripturalRootsAndStrongNumbers?.length ?? 0) > 0 ||
+        (domainExpansion.esotericMotifIndexCodes?.length ?? 0) > 0)
+  );
 
   return (
-    <section className="rounded-xl border border-stone-800 bg-stone-900/75 p-5 sm:p-6 space-y-5 shadow-xl">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-stone-800 pb-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/50 text-[10px] font-mono uppercase tracking-widest text-emerald-300 flex items-center gap-1.5">
-              <Cpu className="w-3 h-3 text-emerald-400" />
-              4-Stage Retrieval &amp; Precision Architecture
-            </span>
-            <span className="text-[11px] font-mono text-stone-400">
-              {stats.isCuratedArchive
-                ? 'Curated Static Corpus · Pre-Verified Citations'
-                : `Cross-Linguistic Expansion · Hybrid BM25+Vector · Reranker · ±${stats.contextWindowRadiusParagraphs} Para Window`}
-            </span>
-          </div>
-          <h3 className="font-serif font-bold text-lg text-stone-100">
-            Search Engine Precision &amp; Anti-Noise Telemetry
-          </h3>
-        </div>
+    <section
+      aria-label="Retrieval details"
+      className="rounded-xl border border-stone-800 bg-stone-900/60 shadow-sm overflow-hidden"
+    >
+      {/* Always-visible compact strip + disclosure trigger */}
+      <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={() => setIsExpanded((prev) => !prev)}
+          aria-expanded={isExpanded}
+          aria-controls={detailsId}
+          className="inline-flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-stone-300 hover:text-amber-300 font-semibold transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 rounded"
+        >
+          {isExpanded ? (
+            <ChevronDown className="w-4 h-4 text-amber-400" />
+          ) : (
+            <ChevronRight className="w-4 h-4 text-stone-400" />
+          )}
+          <Database className="w-3.5 h-3.5 text-stone-400" />
+          <span>Retrieval details</span>
+        </button>
 
-        {/* Honest Pipeline Telemetry Badges */}
-        {stats.isCuratedArchive ? (
-          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
-            <span className="px-2.5 py-1 rounded-lg bg-amber-950/50 border border-amber-700/60 text-amber-200 flex items-center gap-1.5">
-              <Archive className="w-3.5 h-3.5 text-amber-400" />
-              Curated Archival Dossier (Pre-Verified Corpus)
-            </span>
-            <span className="px-2.5 py-1 rounded-lg bg-stone-950 border border-stone-800 text-stone-300">
-              Surviving Curated Sources: {stats.survivingPrecisionChunks}
-            </span>
-          </div>
-        ) : (
-          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
-            <span className="px-2.5 py-1 rounded-lg bg-stone-950 border border-stone-800 text-sky-300 flex items-center gap-1.5">
-              <GitMerge className="w-3.5 h-3.5 text-sky-400" />
-              Candidates Fetched: {stats.hybridCandidatesFetched} · BM25 (
-              {Math.round(stats.bm25SparseWeight * 100)}%) + Dense (
-              {Math.round(stats.denseVectorWeight * 100)}%)
-            </span>
-            <span className="px-2.5 py-1 rounded-lg bg-stone-950 border border-emerald-800/60 text-emerald-300 flex items-center gap-1.5">
-              <Filter className="w-3.5 h-3.5 text-emerald-400" />
-              Reranker: {stats.crossEncoderModel ?? 'None (Unscored)'} · Noise Discarded:{' '}
-              {stats.noiseDiscardPercentage != null ? `${stats.noiseDiscardPercentage}%` : 'N/A'}
-            </span>
-            <span className="px-2.5 py-1 rounded-lg bg-stone-950 border border-amber-800/60 text-amber-300 flex items-center gap-1.5">
-              <Maximize2 className="w-3.5 h-3.5 text-amber-400" />
-              Context Window: ±{stats.contextWindowRadiusParagraphs} Paragraphs
-            </span>
-          </div>
-        )}
+        {/* Compact grounding + coverage summary pills */}
+        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+          {groundingCounts && (
+            <>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-emerald-300 bg-emerald-950/50 border-emerald-800/60">
+                <ShieldCheck className="w-3 h-3" />
+                {groundingCounts.verified} verified{' '}
+                {groundingCounts.verified === 1 ? 'quote' : 'quotes'}
+              </span>
+              <span className="px-2 py-0.5 rounded border text-sky-300 bg-sky-950/50 border-sky-800/60">
+                {groundingCounts.summary} grounded{' '}
+                {groundingCounts.summary === 1 ? 'summary' : 'summaries'}
+              </span>
+              {groundingCounts.leads > 0 && (
+                <span className="px-2 py-0.5 rounded border text-stone-400 bg-stone-950 border-stone-800">
+                  {groundingCounts.leads} unverified{' '}
+                  {groundingCounts.leads === 1 ? 'lead' : 'leads'}
+                </span>
+              )}
+            </>
+          )}
+
+          {coverageList.slice(0, 4).map((entry, idx) => {
+            const { text, tone } = coverageStatusLabel(entry);
+            return (
+              <span
+                key={`compact-${entry.source}-${idx}`}
+                className={`px-2 py-0.5 rounded border ${coverageToneClass(tone)}`}
+              >
+                {entry.source}: {text}
+              </span>
+            );
+          })}
+          {coverageList.length > 4 && !isExpanded && (
+            <span className="text-stone-500">+{coverageList.length - 4} more</span>
+          )}
+        </div>
       </div>
 
-      {/* Domain-Specific Query Expansion (Strictly Recorded Telemetry Only) */}
-      {!domainExpansion ? (
-        <div className="rounded-lg border border-stone-800 bg-stone-950/70 p-4 text-xs font-mono text-stone-400">
-          No cross-linguistic query expansion telemetry was recorded for this dossier.
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          {/* Academic Vector */}
-          <div className="p-3.5 rounded-lg bg-stone-950/80 border border-stone-800 space-y-2">
-            <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-sky-400 font-semibold">
-              <Microscope className="w-3.5 h-3.5" />
-              1. Academic Vocabulary
+      {/* Expanded Coverage & Methodology Details */}
+      {isExpanded && (
+        <div
+          id={detailsId}
+          className="px-4 pb-4 pt-3 border-t border-stone-800/90 space-y-4 bg-stone-950/40"
+        >
+          {/* Per-Source Coverage Matrix */}
+          {coverageList.length > 0 && (
+            <div className="space-y-2">
+              <span className="text-[10px] font-mono uppercase tracking-wider text-stone-400 block font-semibold">
+                Corpus Adapter Coverage
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {coverageList.map((entry, idx) => {
+                  const { text, tone } = coverageStatusLabel(entry);
+                  return (
+                    <span
+                      key={`full-${entry.source}-${idx}`}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-mono ${coverageToneClass(
+                        tone
+                      )}`}
+                    >
+                      <span className="font-semibold">{entry.source}</span>
+                      <span className="opacity-80">· {text}</span>
+                    </span>
+                  );
+                })}
+              </div>
             </div>
-            <p className="text-[11px] font-mono text-stone-400 line-clamp-2">
-              {domainExpansion.academicVector}
-            </p>
-            <div className="flex flex-wrap gap-1 pt-1">
-              {(domainExpansion.academicTerms ?? []).map((term, i) => (
-                <span
-                  key={i}
-                  className="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-950/40 border border-sky-800/40 text-sky-200"
-                >
-                  {term}
-                </span>
-              ))}
-            </div>
-          </div>
+          )}
 
-          {/* Scriptural Roots & Strong's Concordance */}
-          <div className="p-3.5 rounded-lg bg-stone-950/80 border border-stone-800 space-y-2">
-            <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-emerald-400 font-semibold">
-              <BookOpen className="w-3.5 h-3.5" />
-              2. Scriptural Roots &amp; Strong&apos;s
-            </div>
-            <p className="text-[11px] font-mono text-stone-400 line-clamp-2">
-              {domainExpansion.scripturalVector}
-            </p>
-            <div className="flex flex-wrap gap-1 pt-1">
-              {(domainExpansion.scripturalRootsAndStrongNumbers ?? []).map((term, i) => (
-                <span
-                  key={i}
-                  className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-950/40 border border-emerald-800/40 text-emerald-200"
-                >
-                  {term}
+          {/* Honest Retrieval Telemetry */}
+          {hasTelemetry && telemetry && (
+            <div className="space-y-2">
+              <span className="text-[10px] font-mono uppercase tracking-wider text-stone-400 block font-semibold">
+                Retrieval &amp; Ranking Summary
+              </span>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                <span className="px-2.5 py-1 rounded bg-stone-950 border border-stone-800 text-stone-300 inline-flex items-center gap-1.5">
+                  <Filter className="w-3 h-3 text-sky-400" />
+                  Candidates retrieved: {telemetry.hybridCandidatesFetched}
                 </span>
-              ))}
+                <span className="px-2.5 py-1 rounded bg-stone-950 border border-stone-800 text-stone-300">
+                  Selected chunks: {telemetry.survivingPrecisionChunks}
+                </span>
+                {telemetry.crossEncoderModel && (
+                  <span className="px-2.5 py-1 rounded bg-stone-950 border border-stone-800 text-stone-400">
+                    Ranker: {telemetry.crossEncoderModel}
+                  </span>
+                )}
+                {telemetry.noiseDiscardPercentage != null && (
+                  <span className="px-2.5 py-1 rounded bg-stone-950 border border-stone-800 text-stone-400">
+                    Filtered: {telemetry.noiseDiscardPercentage}%
+                  </span>
+                )}
+              </div>
             </div>
-          </div>
+          )}
 
-          {/* Manuscript Codices & Shelfmarks */}
-          <div className="p-3.5 rounded-lg bg-stone-950/80 border border-stone-800 space-y-2">
-            <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-amber-400 font-semibold">
-              <Scroll className="w-3.5 h-3.5" />
-              3. Manuscript Shelfmarks
+          {/* Per-Lens Sub-Queries (strictly recorded telemetry only, neutral labels) */}
+          {hasExpansion && domainExpansion ? (
+            <div className="space-y-2">
+              <span className="text-[10px] font-mono uppercase tracking-wider text-stone-400 block font-semibold">
+                Per-Lens Retrieval Queries
+              </span>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+                {[
+                  {
+                    label: 'Academic lens',
+                    vector: domainExpansion.academicVector,
+                    terms: domainExpansion.academicTerms ?? [],
+                    tone: 'text-emerald-400',
+                    chip: 'bg-emerald-950/40 border-emerald-800/40 text-emerald-200',
+                  },
+                  {
+                    label: 'Historical lens',
+                    vector: domainExpansion.manuscriptVector,
+                    terms: domainExpansion.manuscriptArtifactsAndShelfmarks ?? [],
+                    tone: 'text-sky-400',
+                    chip: 'bg-sky-950/40 border-sky-800/40 text-sky-200',
+                  },
+                  {
+                    label: 'Scriptural lens',
+                    vector: domainExpansion.scripturalVector,
+                    terms: domainExpansion.scripturalRootsAndStrongNumbers ?? [],
+                    tone: 'text-amber-400',
+                    chip: 'bg-amber-950/40 border-amber-800/40 text-amber-200',
+                  },
+                  {
+                    label: 'Esoteric lens',
+                    vector: domainExpansion.esotericVector,
+                    terms: domainExpansion.esotericMotifIndexCodes ?? [],
+                    tone: 'text-purple-400',
+                    chip: 'bg-purple-950/40 border-purple-800/40 text-purple-200',
+                  },
+                ]
+                  .filter((item) => item.vector || item.terms.length > 0)
+                  .map((item) => (
+                    <div
+                      key={item.label}
+                      className="p-3 rounded-lg bg-stone-950/80 border border-stone-800 space-y-1.5"
+                    >
+                      <span
+                        className={`text-[10px] font-mono uppercase tracking-wider font-semibold block ${item.tone}`}
+                      >
+                        {item.label}
+                      </span>
+                      {item.vector && (
+                        <p className="text-[11px] font-mono text-stone-400 break-words">
+                          {item.vector}
+                        </p>
+                      )}
+                      {item.terms.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {item.terms.map((term, i) => (
+                            <span
+                              key={i}
+                              className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${item.chip}`}
+                            >
+                              {term}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+              </div>
             </div>
-            <p className="text-[11px] font-mono text-stone-400 line-clamp-2">
-              {domainExpansion.manuscriptVector}
-            </p>
-            <div className="flex flex-wrap gap-1 pt-1">
-              {(domainExpansion.manuscriptArtifactsAndShelfmarks ?? []).map((term, i) => (
-                <span
-                  key={i}
-                  className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-950/40 border border-amber-800/40 text-amber-200"
-                >
-                  {term}
-                </span>
-              ))}
-            </div>
-          </div>
-
-          {/* Esoteric / Folklore Motif Index */}
-          <div className="p-3.5 rounded-lg bg-stone-950/80 border border-stone-800 space-y-2">
-            <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-purple-400 font-semibold">
-              <Sparkles className="w-3.5 h-3.5" />
-              4. Folklore Motif Index
-            </div>
-            <p className="text-[11px] font-mono text-stone-400 line-clamp-2">
-              {domainExpansion.esotericVector}
-            </p>
-            <div className="flex flex-wrap gap-1 pt-1">
-              {(domainExpansion.esotericMotifIndexCodes ?? []).map((term, i) => (
-                <span
-                  key={i}
-                  className="text-[10px] font-mono px-2 py-0.5 rounded bg-purple-950/40 border border-purple-800/40 text-purple-200"
-                >
-                  {term}
-                </span>
-              ))}
-            </div>
-          </div>
+          ) : (
+            coverageList.length === 0 &&
+            !hasTelemetry && (
+              <p className="text-xs font-mono text-stone-400">
+                No retrieval telemetry was recorded for this dossier.
+              </p>
+            )
+          )}
         </div>
       )}
     </section>
   );
 };
+
+export const SearchOptimizationPanel = RetrievalDetailsPanel;

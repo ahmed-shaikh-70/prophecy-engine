@@ -1,14 +1,30 @@
 export type EpistemologicalStance =
-  | 'Unverifiable Metaphysical Claim'
+  | 'Scientifically Supported'
   | 'Scientifically Proven'
+  | 'Historically Supported'
   | 'Historically Debunked'
-  | 'Allegorical / Symbolic'
+  | 'Scholarly Consensus'
+  | 'Scholarly Debate'
   | 'Scripturally Supported'
+  | 'Allegorical / Symbolic'
   | 'Syncretic Origin'
-  | 'Archaeological Ambiguity';
+  | 'Archaeological Ambiguity'
+  | 'Unverifiable Metaphysical Claim'
+  | 'Insufficient Evidence'
+  | (string & {});
 
-export type ClaimCategory =
+/** Categories offered by the search bar. */
+export type CurrentClaimCategory =
   | 'All Categories'
+  | 'Science & Technology'
+  | 'History'
+  | 'Religion & Scripture'
+  | 'Mythology & Folklore'
+  | 'Esoteric & Occult'
+  | 'Archaeology';
+
+/** Legacy categories that may still appear in old saved reports. */
+export type LegacyClaimCategory =
   | 'Occult History'
   | 'Scientific Myth'
   | 'Scriptural Concept'
@@ -16,28 +32,63 @@ export type ClaimCategory =
   | 'Metaphysical Claim'
   | 'Comparative Religion';
 
-export type OccultEntityType =
+export type ClaimCategory = CurrentClaimCategory | LegacyClaimCategory;
+
+/** Widened entity type (optional on reports). Legacy occult values remain valid. */
+export type EntityType =
+  | 'General Topic'
+  | 'Historical Event'
+  | 'Historical Figure'
+  | 'Scientific Claim'
+  | 'Religious Concept'
+  | 'Mythological Figure'
+  | 'Text / Manuscript'
+  | 'Philosophical Concept'
   | 'Mystical Figure'
   | 'Occult Process / Ritual'
   | 'Mystical Concept'
   | 'Manuscript / Artifact'
-  | 'Entity / Spirit';
+  | 'Entity / Spirit'
+  | (string & {});
+
+/** @deprecated Alias kept so legacy view imports continue to typecheck. */
+export type OccultEntityType = EntityType;
 
 export type SourceHierarchyTier = 1 | 2 | 3 | 4;
+
+export type GroundingTier =
+  | 'Verified Direct Quote'
+  | 'Grounded Summary (Abstract/Snippet Only)'
+  | 'Unverified Lead';
+
+export type ContentGranularity = 'full_text' | 'abstract' | 'snippet' | 'metadata';
+
+export type PillarEvidenceStatus =
+  | 'Verified Direct Quote'
+  | 'Grounded Summary (Abstract/Snippet Only)'
+  | 'Insufficient Evidence'
+  | 'Not Applicable'
+  // Legacy values from older saved reports
+  | 'Verified Retrieved'
+  | (string & {});
+
+export type RetrievalStatus = 'Verified' | 'Limited Evidence' | 'Insufficient Evidence';
+
+export type SourceStance = 'Supports' | 'Refutes' | 'Provides Context' | 'Debunked';
 
 export interface PhysicalManuscriptLocation {
   id: string;
   manuscriptName: string;
-  shelfmark: string;
+  shelfmark?: string | null;
   institutionName: string;
   city: string;
   country: string;
-  latitude: number;
-  longitude: number;
-  accessStatus: string;
-  digitalScanUrl?: string;
-  googleMapsUrl: string;
-  historicalSignificance: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  accessStatus?: string | null;
+  digitalScanUrl?: string | null;
+  googleMapsUrl?: string | null;
+  historicalSignificance?: string | null;
   associatedPillar: 'academic' | 'historical' | 'scriptural' | 'esoteric';
 }
 
@@ -50,30 +101,36 @@ export interface SourceCitation {
   authorOrSource: string;
   yearOrEra: string;
   work: string;
-  manuscriptOrCatalogId?: string;
+  manuscriptOrCatalogId?: string | null;
   primaryExcerpt: string;
   surroundingContext: string;
-  extendedContextWindow?: string;
-  precedingTwoParagraphs?: string[];
-  followingTwoParagraphs?: string[];
+  extendedContextWindow?: string | null;
+  precedingTwoParagraphs?: string[] | null;
+  followingTwoParagraphs?: string[] | null;
   bm25Score?: number | null;
   denseVectorScore?: number | null;
   crossEncoderScore?: number | null;
-  translationNotes?: string;
-  stance: 'Supports' | 'Refutes' | 'Provides Context' | 'Debunked';
+  translationNotes?: string | null;
+  /** Optional/nullable for quarantined Unverified Leads. */
+  stance?: SourceStance | null;
+  groundingTier?: GroundingTier | null;
+  contentGranularity?: ContentGranularity | null;
+  /** Legacy status accepted so older saved reports still render. */
   verificationStatus?:
     | 'Verified Retrieved'
     | 'Unverified (Model Memory)'
     | 'Unverified Lead'
-    | 'Curated Archive';
-  quoteVerified?: boolean;
-  verified?: boolean;
-  sourceBadge?: string;
-  urlOrArchiveRef?: string;
-  onlineSourceUrl?: string;
-  sourcePlatform?: string;
-  methodologyOrProvenance?: string;
-  physicalLocationId?: string;
+    | 'Curated Archive'
+    | GroundingTier
+    | null;
+  quoteVerified?: boolean | null;
+  verified?: boolean | null;
+  sourceBadge?: string | null;
+  urlOrArchiveRef?: string | null;
+  onlineSourceUrl?: string | null;
+  sourcePlatform?: string | null;
+  methodologyOrProvenance?: string | null;
+  physicalLocationId?: string | null;
 }
 
 export interface DomainQueryExpansion {
@@ -88,7 +145,6 @@ export interface DomainQueryExpansion {
 }
 
 export interface SearchOptimizationTelemetry {
-  isCuratedArchive?: boolean;
   hybridCandidatesFetched: number;
   bm25SparseWeight: number;
   denseVectorWeight: number;
@@ -110,8 +166,9 @@ export interface TimelineNode {
 
 export interface PillarEvaluation {
   stanceSummary: string;
-  confidenceScore: number;
-  evidenceStatus: string;
+  /** null when evidence is insufficient or pillar is not applicable. */
+  confidenceScore: number | null;
+  evidenceStatus: PillarEvidenceStatus;
   keyFindings: string[];
   sources: SourceCitation[];
   unverifiedLeads?: SourceCitation[];
@@ -131,91 +188,142 @@ export interface RecommendedBook {
   centuryOrYear: string;
   keyWork: string;
   relevanceExplanation: string;
-  archiveOrSearchUrl?: string;
-  citationStyle?: string;
+  archiveOrSearchUrl?: string | null;
+  citationStyle?: string | null;
+}
+
+export interface EtymologyItem {
+  rootTerm: string;
+  language: string;
+  literalMeaning: string;
+  historicalDrift: string;
+}
+
+export interface ProphecyVerdict {
+  epistemologicalStance: EpistemologicalStance;
+  /** null when no pillar has enough evidence to compute a score. */
+  confidenceScore: number | null;
+  confidenceLabel:
+    | 'Very High'
+    | 'High'
+    | 'Moderate'
+    | 'Low'
+    | 'Inconclusive'
+    | 'Insufficient Evidence'
+    | 'Metaphysical Boundary'
+    | (string & {});
+  executiveSummary: string;
+  falsifiabilityStatus:
+    | 'Empirically Falsifiable'
+    | 'Historically Testable'
+    | 'Unverifiable Metaphysical'
+    | 'Partially Testable Archeological'
+    | 'Textual / Interpretive'
+    | (string & {});
+  strictHierarchyAudit?: string | null;
+  syncretismRootSummary?: string | null;
+}
+
+export type GroundingMode = 'none' | 'open_corpus' | 'google_search' | 'hybrid' | (string & {});
+
+export interface CoverageEntry {
+  source: string;
+  status: 'ok' | 'empty' | 'timeout' | 'error';
+  count: number;
+}
+
+export interface GroundedSourceLink {
+  title: string;
+  url: string;
+}
+
+export interface GroundingMetadata {
+  mode?: GroundingMode | null;
+  searchSuggestionsHtml?: string | null;
+  fallbackReason?: string | null;
+  groundedSummary?: string | null;
+  groundedSources?: GroundedSourceLink[];
+  webSearchQueries?: string[];
 }
 
 export interface ProphecyReport {
   id: string;
   query: string;
-  category: ClaimCategory;
-  entityType?: OccultEntityType;
-  quickKnowledgeSummary?: string;
+  category: ClaimCategory | (string & {});
+  entityType?: EntityType | null;
+  quickKnowledgeSummary?: string | null;
   timestamp: string;
-  domainExpansion?: DomainQueryExpansion;
-  searchOptimizationTelemetry?: SearchOptimizationTelemetry;
-  verdict: {
-    epistemologicalStance: EpistemologicalStance;
-    confidenceScore: number;
-    confidenceLabel: 'Very High' | 'High' | 'Moderate' | 'Inconclusive' | 'Metaphysical Boundary';
-    executiveSummary: string;
-    falsifiabilityStatus: 'Empirically Falsifiable' | 'Historically Testable' | 'Unverifiable Metaphysical' | 'Partially Testable Archeological';
-    strictHierarchyAudit: string;
-    syncretismRootSummary: string;
-  };
+  domainExpansion?: DomainQueryExpansion | null;
+  searchOptimizationTelemetry?: SearchOptimizationTelemetry | null;
+  coverage?: CoverageEntry[] | null;
+  groundingMetadata?: GroundingMetadata | null;
+  verdict: ProphecyVerdict;
   pillars: FourPillars;
-  timeline: TimelineNode[];
-  physicalManuscriptLocations: PhysicalManuscriptLocation[];
+  timeline?: TimelineNode[];
+  physicalManuscriptLocations?: PhysicalManuscriptLocation[];
   recommendedBooks?: RecommendedBook[];
-  etymologyAndLinguisticRoots: {
-    rootTerm: string;
-    language: string;
-    literalMeaning: string;
-    historicalDrift: string;
-  }[];
-  criticalCounterarguments: string[];
-  openScholarlyQuestions: string[];
+  etymologyAndLinguisticRoots?: EtymologyItem[];
+  criticalCounterarguments?: string[];
+  openScholarlyQuestions?: string[];
 }
 
+/** Autocomplete / example suggestion (neutral, no location previews). */
 export interface SearchSuggestion {
   title: string;
-  entityType: OccultEntityType;
-  category: ClaimCategory;
   subtitle: string;
   query: string;
-  physicalLocationPreview?: string;
+  category: CurrentClaimCategory;
+  group: 'general' | 'historical' | 'esoteric';
 }
 
-export interface GoogleSearchResult {
+export interface SearchSource {
   title: string;
-  url: string;
-  snippet: string;
-  sourceName: string;
-  dateOrYear?: string;
-  type?: string;
+  url?: string | null;
+  author?: string | null;
+  year?: string | number | null;
+  sourceType?: string | null;
+  origin?: string | null;
+  contentGranularity?: ContentGranularity | null;
+  snippet?: string | null;
+  groundingTier?: GroundingTier | null;
 }
 
+/** Universal Search briefing (`/api/v1/search/briefing` -> `searchResult`). */
 export interface FastSearchResponse {
   reportId?: string;
   query: string;
   category: string;
   timestamp: string;
-  retrievalStatus?: string;
+  retrievalStatus?: RetrievalStatus | (string & {});
+  /** Markdown with inline [n] citation chips. */
   summary: string;
   keyTakeaways: string[];
-  googleResults: GoogleSearchResult[];
-  recommendedSources: {
-    title: string;
-    author: string;
-    type: string;
-    work: string;
-    description: string;
-    url?: string;
-  }[];
+  sources: SearchSource[];
   relatedTopics: string[];
-  routerData?: IntentRouterResult;
+  coverage?: CoverageEntry[];
+  groundingMetadata?: GroundingMetadata | null;
 }
 
-export interface IntentRouterResult {
-  executionPath: 'GENERAL_SEARCH' | 'PROPHECY_EVALUATION';
-  subQueries?: {
-    academicLiterature: string;
-    historicalManuscripts: string;
-    scripturalTexts: string;
-    esotericOrigins: string;
-  };
-  generalQuery?: string;
-}
+export type UniversalSearchResponse = FastSearchResponse;
+
+export type HistoryMode = 'search' | 'dossier';
+
+/** A persisted history item: either a Search briefing or a Cross-Verify dossier. */
+export type HistoryEntry =
+  | {
+      mode: 'dossier';
+      id: string;
+      query: string;
+      timestamp: string;
+      report: ProphecyReport;
+    }
+  | {
+      mode: 'search';
+      id: string;
+      query: string;
+      timestamp: string;
+      result: FastSearchResponse;
+    };
 
 export interface FollowUpSourceLink {
   title: string;
@@ -233,6 +341,8 @@ export interface VerifiedChatCitation {
   pillar?: string;
   tierLabel?: string;
   stance?: string;
+  groundingTier?: GroundingTier | null;
+  contentGranularity?: ContentGranularity | null;
   excerpt?: string;
   url?: string;
   sourcePlatform?: string;
@@ -246,74 +356,12 @@ export interface FollowUpChatMessage {
   timestamp: string;
 }
 
-export interface DomainWeights {
-  occult_history: number;
-  scriptural_concept: number;
-  ancient_archaeology: number;
-  scientific_myth: number;
-}
-
-export interface VerifyMythLiveResult {
-  engine: string;
-  evaluation: {
-    status?: string;
-    provenance_factor?: number;
-    preference_match_score: number | null;
-    domain_scores: Record<keyof DomainWeights, number | null>;
-  };
-  evidence: Record<
-    keyof DomainWeights,
-    {
-      status?: string;
-      sources_found: number;
-      stance_breakdown?: Record<string, number>;
-      top_sources: {
-        title: string;
-        url: string;
-        origin: string;
-        stance?: string;
-        stance_confidence?: number | null;
-        evidence_quote?: string;
-        quote_verified?: boolean;
-        relevance?: number | null;
-      }[];
-    }
-  >;
-}
-
-export type ProvenanceType =
-  | 'primary_source'
-  | 'scholarly'
-  | 'secondary_source'
-  | 'generational_unsourced'
-  | 'unknown';
-
-export interface LinguisticEvidenceSource {
-  title: string;
-  url?: string | null;
-  source: string;
-  snippet?: string;
-}
-
-export type LinguisticStratum = 'Ancient' | 'Historic' | 'Exoteric' | 'Archaeological';
-
-export interface LinguisticRootItem {
-  term: string;
-  stratum: LinguisticStratum | string;
-  period: string;
-  rootEtymology: string;
-  originalMeaning: string;
-  modernDriftMeaning: string;
-  driftDelta: string;
-  scholarQuery?: string;
-}
-
 export interface ChatSession {
   id: string;
   reportId?: string;
   title: string;
   topic: string;
-  category: ClaimCategory;
+  category: ClaimCategory | (string & {});
   contextSummary?: string;
   verifiedCitations?: VerifiedChatCitation[];
   createdAt: string;
